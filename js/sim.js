@@ -139,17 +139,26 @@
     const rng = mulberry32(seed);
 
     const homeBoost = meta.neutralSite ? 0 : 2.2;
-    let homeExp = expectedPoints(homeTeam.offense, awayTeam.defense, homeBoost);
-    let awayExp = expectedPoints(awayTeam.offense, homeTeam.defense, 0);
+    let homeExp, awayExp, ovrGap, absGap;
+    if (meta.homeExp != null && meta.awayExp != null) {
+      // Matchup mode: drive expected points from an external projection (e.g. FPI).
+      homeExp = clamp(Number(meta.homeExp), 8, 58);
+      awayExp = clamp(Number(meta.awayExp), 8, 58);
+      ovrGap = homeExp - awayExp;
+      absGap = Math.abs(ovrGap);
+    } else {
+      homeExp = expectedPoints(homeTeam.offense, awayTeam.defense, homeBoost);
+      awayExp = expectedPoints(awayTeam.offense, homeTeam.defense, 0);
 
-    // Talent gap: overall mismatches should win more often (upsets still happen).
-    const homeOvr = Number(homeTeam.overall);
-    const awayOvr = Number(awayTeam.overall);
-    const ovrGap = (Number.isFinite(homeOvr) ? homeOvr : 60) - (Number.isFinite(awayOvr) ? awayOvr : 60);
-    const absGap = Math.abs(ovrGap);
-    // ~0.22 pts expected swing per OVR (on top of off/def already in expectedPoints)
-    homeExp = clamp(homeExp + ovrGap * 0.22, 8, 58);
-    awayExp = clamp(awayExp - ovrGap * 0.22, 8, 58);
+      // Talent gap: overall mismatches should win more often (upsets still happen).
+      const homeOvr = Number(homeTeam.overall);
+      const awayOvr = Number(awayTeam.overall);
+      ovrGap = (Number.isFinite(homeOvr) ? homeOvr : 60) - (Number.isFinite(awayOvr) ? awayOvr : 60);
+      absGap = Math.abs(ovrGap);
+      // ~0.22 pts expected swing per OVR (on top of off/def already in expectedPoints)
+      homeExp = clamp(homeExp + ovrGap * 0.22, 8, 58);
+      awayExp = clamp(awayExp - ovrGap * 0.22, 8, 58);
+    }
 
     // Modern CFB: ~11–14 possessions per side is common
     const homeDrives = 11 + Math.floor(rng() * 4);

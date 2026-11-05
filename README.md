@@ -1,10 +1,32 @@
 # CFB 2026 Season Sim
 
-Minimalist, mobile-friendly **college football season simulator**. Pick an FBS school, load its **real 2026 ESPN schedule and roster**, sim every FBS game week by week, then run a **12-team CFP + bowls** postseason and see an end-of-season recap.
+Minimalist, mobile-friendly **college football simulator** with a **Game Matchup** tool and a full **season sim**. Pick an FBS school, load its **real 2026 ESPN schedule and roster**, sim every FBS game week by week, then run a **12-team CFP + bowls** postseason and see an end-of-season recap.
 
 Pure static **HTML / CSS / JS** + JSON data — suitable for GitHub Pages.
 
 **Live:** [https://coleslaw510.github.io/cfb-sim/](https://coleslaw510.github.io/cfb-sim/)
+
+## Game Matchup
+
+Individual-game simulator for any two of the **138 FBS** teams: home / away / neutral, TeamCrafters overall–offense–defense ratings, roster previews, FPI/SP+ win probability, a single-game drive sim (box score + scoring summary), and a **Simulate series** mode (10 / 100 / 1,000 / 10,000) with head-to-head record, average score, biggest wins, and margin distribution.
+
+**Live:** [https://coleslaw510.github.io/cfb-sim/matchup.html](https://coleslaw510.github.io/cfb-sim/matchup.html)
+
+Deep links: `matchup.html#a=iowa&b=ohio-state&site=home` (also accepts `home=` / `away=`).
+
+### Ratings & win model
+- **Displayed OVR / OFF / DEF** — TeamCrafters CFB27 (same as Season Sim / depth charts).
+- **Win %, spread, total** — `strength = 0.65·ESPN FPI + 0.35·SP+`; predicted margin = strength diff + 2.5 HFA (0 neutral); win% = Φ(margin / σ) with σ fitted on completed 2026 FBS games.
+- **Calibration** (see `data/matchup.json` → `meta.winModel.calibration`): rebuild with `python3 scripts/build_matchup_data.py` after refreshing the [CFB Team Hub](https://github.com/Coleslaw510/cfb-team-hub) snapshot.
+- Single sims reuse `CFBSim.simulateGame` from `js/sim.js`, steered so average scores track the FPI projection. Series mode aggregates many runs; full box scores stay on single sims.
+
+### Refresh matchup data
+```bash
+# From a checkout that also has ../cfb-team-hub/data/teams.json (or pass --hub)
+python3 scripts/build_matchup_data.py
+```
+
+---
 
 ## How to run
 

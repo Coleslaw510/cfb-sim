@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CFB Game Matchup · 2026</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/matchup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="matchup.html">
+      <span class="brand-mark">CFB</span>
+      <div>
+        <div class="brand-title">Game Matchup</div>
+        <div class="brand-sub">2026 FBS · sim any two teams</div>
+      </div>
+    </a>
+    <nav class="topbar-actions">
+      <a class="btn btn-ghost" href="index.html">Season Sim</a>
+      <a class="btn btn-ghost" href="https://coleslaw510.github.io/cfb-team-hub/" target="_blank" rel="noopener">Team Hub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="picker card">
+      <div class="picker-grid">
+        <div class="side" id="sideA">
+          <label class="eyebrow">Team A</label>
+          <div class="team-select">
+            <img id="logoA" class="team-logo" alt="" hidden />
+            <input id="searchA" type="search" placeholder="Search team…" autocomplete="off" />
+          </div>
+          <div class="suggest" id="suggestA" hidden></div>
+        </div>
+        <div class="site-col">
+          <label class="eyebrow">Site</label>
+          <div class="seg" role="group" aria-label="Game site">
+            <button type="button" data-site="home" aria-pressed="true">A Home</button>
+            <button type="button" data-site="neutral" aria-pressed="false">Neutral</button>
+            <button type="button" data-site="away" aria-pressed="false">B Home</button>
+          </div>
+          <div class="swap-row">
+            <button type="button" class="btn btn-ghost" id="btnSwap" title="Swap teams">⇄ Swap</button>
+          </div>
+        </div>
+        <div class="side" id="sideB">
+          <label class="eyebrow">Team B</label>
+          <div class="team-select">
+            <img id="logoB" class="team-logo" alt="" hidden />
+            <input id="searchB" type="search" placeholder="Search team…" autocomplete="off" />
+          </div>
+          <div class="suggest" id="suggestB" hidden></div>
+        </div>
+      </div>
+      <p class="hint muted" id="dataHint">Loading teams…</p>
+    </section>
+
+    <section id="matchup" class="card matchup" hidden>
+      <div class="vs-head" id="vsHead"></div>
+      <div class="ratings-row" id="ratingsRow"></div>
+      <div class="proj-row" id="projRow"></div>
+
+      <div class="actions">
+        <button type="button" class="btn btn-primary" id="btnSimOnce">Simulate game</button>
+        <div class="series-wrap">
+          <span class="eyebrow">Simulate series</span>
+          <div class="seg" id="seriesSeg" role="group" aria-label="Series length">
+            <button type="button" data-n="10">10</button>
+            <button type="button" data-n="100" aria-pressed="true">100</button>
+            <button type="button" data-n="1000">1,000</button>
+            <button type="button" data-n="10000">10,000</button>
+          </div>
+          <button type="button" class="btn btn-accent" id="btnSeries">Run series</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="rosterPreview" class="card" hidden>
+      <div class="card-head">
+        <h2>Roster preview</h2>
+        <p class="muted small">Key starters by position · TeamCrafters OVRs · click a team for the full roster</p>
+      </div>
+      <div class="roster-preview-grid" id="rosterPreviewGrid"></div>
+    </section>
+
+    <section id="seriesOut" class="card" hidden></section>
+    <section id="gameOut" class="card" hidden></section>
+
+    <section class="card glossary">
+      <h2>How ratings &amp; odds work</h2>
+      <ul class="muted small">
+        <li><b>Overall / Offense / Defense</b> are TeamCrafters CFB27 video-game ratings (40–99), the same ones used in Season Sim depth charts.</li>
+        <li><b>Win %</b>, projected spread and total come from an ESPN FPI + SP+ model calibrated on 2026 FBS results (see footer).</li>
+        <li><b>Simulate game</b> runs the existing drive-based engine, steered so average scores track the FPI projection.</li>
+        <li><b>Simulate series</b> repeats the matchup N times and summarizes the head-to-head — full box scores stay on single sims.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="footerMeta" class="muted small"></span>
+    <a class="muted small" href="index.html">← Season Sim &amp; Dynasty</a>
+  </footer>
+
+  <div class="modal" id="rosterModal" hidden>
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="rosterModalTitle">
+      <div class="modal-head">
+        <h2 id="rosterModalTitle">Roster</h2>
+        <button type="button" class="btn btn-ghost" data-close>Close</button>
+      </div>
+      <div id="rosterModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="js/sim.js"></script>
+  <script src="js/matchup.js"></script>
+</body>
+</html>
