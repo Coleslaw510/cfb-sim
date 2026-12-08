@@ -80,9 +80,10 @@ Every game is simulated **possession by possession** (`js/sim.js`):
 2. Home field adds a small bump to the home offense (≈ 2.4 points); neutral-site games get none.
 3. Each drive produces points, yards, a first down or two, and a quarter — so **quarters always sum to the final score** and the box score is a byproduct of the drives rather than a separate invention.
 4. College OT: equal possessions from the 25; from the third period on, two-point tries only. No 10-point "OT" margins.
-5. Leaders (pass/rush/rec) are drawn from the actual depth chart of each team, with the roster loaded for every FBS participant.
+5. Leaders (pass/rush/rec) are drawn from the actual depth chart of each team, with the roster loaded for every FBS participant. Touchdowns are dealt out from the drive log, so the leader lines always add up to the team's score (`pass TD + rush TD = team TD`, receiving TD = passing TD).
+6. Yardage is scaled to the real box-score range: about **410 total yards** per team (≈ 229 pass / 175 rush), 36 attempts, 1.3 turnovers and a 36% third-down rate.
 
-Measured output over 4,000 neutral games: **56.6 combined points**, home teams win **53.2%** of even matchups, and neutral favorites win **50.4 / 64.1 / 73.5 / 79.7 / 87.3 / 95.8%** at OVR gaps of 0 / 4 / 8 / 10 / 14 / 20.
+Measured output: **~56 combined points** with **410 yards** a side, home teams win **56.9%** of even matchups (51.9% at a neutral site), and neutral favorites win **62.8 / 74.3 / 79.5 / 88.3 / 95.0%** at OVR gaps of 4 / 8 / 10 / 14 / 20.
 
 RNG is seeded from `eventId + week + seasonSeed`, so a season replays identically until you reset it.
 

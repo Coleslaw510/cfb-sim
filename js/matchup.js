@@ -505,9 +505,16 @@
     const seed = (Math.random() * 1e9) | 0;
     const { result, home, away } = await runOneSim(seed);
     const rng = mulberry32(seed ^ 0xabc);
-    const hq = splitQuarters(result.homeScore - (result.ot ? Math.min(result.homeScore, 8) : 0), rng);
-    const aq = splitQuarters(result.awayScore - (result.ot ? Math.min(result.awayScore, 8) : 0), rng);
-    // put OT remainder in OT column conceptually — show in final only
+    const hs0 = result.homeStats || {};
+    const as0 = result.awayStats || {};
+    const realQ = (q, total) => Array.isArray(q) && q.length === 4 && q.reduce((a, b) => a + b, 0) <= total;
+    const hq = realQ(hs0.quarters, result.homeScore)
+      ? hs0.quarters.slice()
+      : splitQuarters(result.homeScore - (result.ot ? Math.min(result.homeScore, 8) : 0), rng);
+    const aq = realQ(as0.quarters, result.awayScore)
+      ? as0.quarters.slice()
+      : splitQuarters(result.awayScore - (result.ot ? Math.min(result.awayScore, 8) : 0), rng);
+    // any points past the four quarters are overtime (or a safety correction)
     const drives = scoringSummary(result, home, away, rng);
     const out = $("#gameOut");
     out.hidden = false;

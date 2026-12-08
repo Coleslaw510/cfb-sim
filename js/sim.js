@@ -159,8 +159,9 @@
         gained = 14 + Math.floor(rng() * 26); // punt
       }
 
-      // Big plays: every drive gets a little extra variance
-      gained = Math.max(0, Math.round(gained * (0.88 + rng() * 0.28)));
+      // Big plays: every drive gets a little extra variance. The 0.78 keeps
+      // team totals near the ~400 yards a real offense puts up per game.
+      gained = Math.max(0, Math.round(gained * (0.88 + rng() * 0.28) * 0.78));
       const passShare = clamp(passBias + (rng() - 0.5) * 0.22, 0.34, 0.82);
       passYds += Math.round(gained * passShare);
       rushYds += gained - Math.round(gained * passShare);
@@ -220,8 +221,33 @@
     const wr3 = depthPlayer(roster, "WR", 2, rng);
     const te1 = depthPlayer(roster, "TE", 0, rng);
 
-    const passTds = clamp(Math.round(off.points / 9 + (rng() - 0.45) * 1.6), 0, 6);
-    const rushTds = clamp(Math.round(off.points / 13) - Math.floor(passTds * 0.35), 0, 5);
+    // Touchdowns come straight from the drive log so the leader lines always
+    // reconcile with the final score instead of being re-guessed from points.
+    const totalTds = Math.max(0, off.tds || 0);
+    const tdPassShare = clamp(0.5 + (off.passBias - 0.56) * 1.25 + (rng() - 0.5) * 0.18, 0.2, 0.9);
+    const passTds = clamp(Math.round(totalTds * tdPassShare), 0, totalTds);
+    const rushTds = totalTds - passTds;
+
+    function splitTds(n, weights) {
+      const out = weights.map(() => 0);
+      const sum = weights.reduce((a, b) => a + b, 0);
+      for (let i = 0; i < n; i++) {
+        let r = rng() * sum;
+        let placed = false;
+        for (let j = 0; j < weights.length; j++) {
+          r -= weights[j];
+          if (r <= 0) {
+            out[j] += 1;
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) out[out.length - 1] += 1;
+      }
+      return out;
+    }
+    const recTds = splitTds(passTds, [0.36, 0.25, 0.23, 0.16]);
+    const rushTdSplit = splitTds(rushTds, [0.56, 0.29, 0.15]);
 
     const rush1 = Math.round(off.rushYds * (0.54 + rng() * 0.16));
     const rush2 = Math.max(0, off.rushYds - rush1 - Math.round(rng() * 16));
@@ -237,11 +263,13 @@
     const recTE = Math.round(off.passYds * shareTE);
 
     const recv = [
-      { name: wr1.name, class: wr1.class, rec: clamp(Math.round(off.completions * (0.24 + rng() * 0.1)), 1, 14), yds: rec1, td: Math.min(passTds, 2) },
-      { name: wr2.name, class: wr2.class, rec: clamp(Math.round(off.completions * (0.17 + rng() * 0.08)), 1, 12), yds: rec2, td: Math.max(0, Math.min(passTds - 1, 1)) },
-      { name: te1.name, class: te1.class, rec: clamp(Math.round(off.completions * (0.13 + rng() * 0.07)), 1, 9), yds: recTE, td: Math.max(0, Math.min(passTds - 2, 1)) },
-      { name: wr3.name, class: wr3.class, rec: clamp(Math.round(off.completions * (0.10 + rng() * 0.06)), 0, 8), yds: rec3, td: 0 },
-    ].filter((p) => p.rec > 0);
+      { name: wr1.name, class: wr1.class, rec: clamp(Math.round(off.completions * (0.24 + rng() * 0.1)), 1, 14), yds: rec1, td: recTds[0] },
+      { name: wr2.name, class: wr2.class, rec: clamp(Math.round(off.completions * (0.17 + rng() * 0.08)), 1, 12), yds: rec2, td: recTds[1] },
+      { name: te1.name, class: te1.class, rec: clamp(Math.round(off.completions * (0.13 + rng() * 0.07)), 1, 9), yds: recTE, td: recTds[2] },
+      { name: wr3.name, class: wr3.class, rec: clamp(Math.round(off.completions * (0.10 + rng() * 0.06)), 0, 8), yds: rec3, td: recTds[3] },
+    ]
+      .map((p) => (p.td > p.rec ? Object.assign({}, p, { rec: p.td }) : p))
+      .filter((p) => p.rec > 0 || p.td > 0);
 
     return {
       passing: {
@@ -254,9 +282,9 @@
         int: off.ints,
       },
       rushing: [
-        { name: rb1.name, class: rb1.class, att: Math.round(off.rushAtt * 0.58), yds: rush1, td: Math.min(rushTds, 2) },
-        { name: rb2.name, class: rb2.class, att: Math.max(2, off.rushAtt - Math.round(off.rushAtt * 0.58) - 3), yds: rush2, td: Math.max(0, rushTds - 2) },
-        { name: qb.name, class: qb.class, att: Math.max(2, Math.round(off.rushAtt * 0.12)), yds: qbRush, td: 0 },
+        { name: rb1.name, class: rb1.class, att: Math.round(off.rushAtt * 0.58), yds: rush1, td: rushTdSplit[0] },
+        { name: rb2.name, class: rb2.class, att: Math.max(2, off.rushAtt - Math.round(off.rushAtt * 0.58) - 3), yds: rush2, td: rushTdSplit[1] },
+        { name: qb.name, class: qb.class, att: Math.max(2, Math.round(off.rushAtt * 0.12)), yds: qbRush, td: rushTdSplit[2] },
       ],
       receiving: recv,
       defense: null,
@@ -286,11 +314,18 @@
     let home = 0;
     let away = 0;
     let period = 0;
+    const score = { home: { td: 0, fg: 0 }, away: { td: 0, fg: 0 } };
     while (period < 12) {
       period += 1;
       if (period <= 2) {
-        home += possessionPoints(homeExp, awayExp);
-        away += possessionPoints(awayExp, homeExp);
+        const h = possessionPoints(homeExp, awayExp);
+        const a = possessionPoints(awayExp, homeExp);
+        home += h;
+        away += a;
+        if (h === 7) score.home.td += 1;
+        else if (h === 3) score.home.fg += 1;
+        if (a === 7) score.away.td += 1;
+        else if (a === 3) score.away.fg += 1;
       } else {
         home += twoPoint(homeExp, awayExp);
         away += twoPoint(awayExp, homeExp);
@@ -298,7 +333,7 @@
       if (home !== away) break;
     }
     if (home === away) home += 2;
-    return { home, away, periods: period };
+    return { home, away, periods: period, score };
   }
 
   function simulateGame(homeTeam, awayTeam, meta) {
@@ -343,6 +378,11 @@
       const otResult = simulateCollegeOT(homeExpPts, awayExpPts, rng);
       homeOff.points += otResult.home;
       awayOff.points += otResult.away;
+      // keep the drive log honest: OT touchdowns and field goals count too
+      homeOff.tds += otResult.score.home.td;
+      homeOff.fgs += otResult.score.home.fg;
+      awayOff.tds += otResult.score.away.td;
+      awayOff.fgs += otResult.score.away.fg;
       otPeriods = otResult.periods;
     }
 
@@ -354,6 +394,8 @@
       return {
         points: off.points,
         quarters: off.quarters,
+        tds: off.tds,
+        fgs: off.fgs,
         totalYds: off.totalYds,
         passYds: off.passYds,
         rushYds: off.rushYds,
