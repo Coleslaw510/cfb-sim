@@ -1600,7 +1600,12 @@
     if (shopFilter.afford) list = list.filter((row) => row.cost <= coins);
     if (sort === "cost") list.sort((a, b) => a.cost - b.cost);
     else if (sort === "name") list.sort((a, b) => String(a.p.n).localeCompare(String(b.p.n)));
-    else if (sort === "upgrade") list.sort((a, b) => (b.info.delta || -99) - (a.info.delta || -99) || b.p.ovr - a.p.ovr);
+    else if (sort === "upgrade") {
+      // Weight by position so a punter upgrade cannot outrank a quarterback one.
+      const weight = { QB: 1.6, WR: 1.05, OL: 1.0, DL: 1.0, LB: 1.0, DB: 1.0, RB: 0.95, TE: 0.9, K: 0.35, P: 0.35 };
+      const score = (row) => (row.info.delta > 0 ? row.info.delta * (weight[row.info.bucket] || 1) : -99);
+      list.sort((a, b) => score(b) - score(a) || b.p.ovr - a.p.ovr);
+    }
     else list.sort((a, b) => b.p.ovr - a.p.ovr || a.cost - b.cost);
     const total = list.length;
     const shown = list.slice(0, shopFilter.limit);
