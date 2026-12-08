@@ -68,7 +68,7 @@ Coins are earned from season goals and **carry across seasons and teams**. A com
 
 Real historical players only, ~1,315 across every FBS school, OVR 40–99 on the same scale as team ratings. Prices scale with OVR (`15 + (ovr−39)² × 0.22`): OVR 70 ≈ 226, 80 ≈ 385, 90 ≈ 587, 99 ≈ 807.
 
-Purchases are permanent and apply to your program only. They are inserted into the depth chart and **immediately re-sorted by OVR**, so buying a 92 when you already start a 96 makes the 92 the backup — the best player at each position always starts. Your team's offense/defense ratings get a boost proportional to the real lineup upgrade (weighted starter OVR delta × 1.6, capped at +18).
+The shop opens sorted by **Biggest upgrade** (and filters to what you can afford when coins are tight), so the first card you see is a player who actually improves your lineup. Purchases are permanent and apply to your program only. They are inserted into the depth chart and **immediately re-sorted by OVR**, so buying a 92 when you already start a 96 makes the 92 the backup — the best player at each position always starts. Your team's offense/defense ratings get a boost proportional to the real lineup upgrade (weighted starter OVR delta × 1.6, capped at +18).
 
 ---
 

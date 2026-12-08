@@ -1659,7 +1659,10 @@
     $("#shopMeta").textContent = state.ownedPlayerIds.length + " signed · purchases are permanent";
     renderShopGrid();
     renderTopbar();
-    toast("Signed " + p.n + " (" + p.ovr + " OVR)" + (info.delta > 0 ? " · new starter at " + info.bucket : ""));
+    toast(
+      "Signed " + p.n + " (" + p.ovr + " OVR) · " +
+        (info.delta > 0 ? "new starter at " + info.bucket : "backup, no upgrade to your lineup")
+    );
   }
 
   /* ------------------------------------------------------------------ */
