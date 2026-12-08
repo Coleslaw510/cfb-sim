@@ -1,267 +1,169 @@
-# CFB 2026 Season Sim
+# CFB Dynasty
 
-Minimalist, mobile-friendly **college football simulator** with a **Game Matchup** tool and a full **season sim**. Pick an FBS school, load its **real 2026 ESPN schedule and roster**, sim every FBS game week by week, then run a **12-team CFP + bowls** postseason and see an end-of-season recap.
+A mobile-first **college football dynasty sim** that runs entirely in the browser: pick any of the **138 FBS programs**, play the real 2026 schedule week by week, chase a **12-team College Football Playoff**, and spend your coin haul in the **All-Time Shop** on real historical players until the roster is yours.
 
-Pure static **HTML / CSS / JS** + JSON data — suitable for GitHub Pages.
+Pure static **HTML / CSS / JS** + JSON data — no build step, ready for GitHub Pages.
 
-**Live:** [https://coleslaw510.github.io/cfb-sim/](https://coleslaw510.github.io/cfb-sim/)
-
-## Game Matchup
-
-Individual-game simulator for any two of the **138 FBS** teams: home / away / neutral, TeamCrafters overall–offense–defense ratings, roster previews, FPI/SP+ win probability, a single-game drive sim (box score + scoring summary), and a **Simulate series** mode (10 / 100 / 1,000 / 10,000) with head-to-head record, average score, biggest wins, and margin distribution.
-
-**Live:** [https://coleslaw510.github.io/cfb-sim/matchup.html](https://coleslaw510.github.io/cfb-sim/matchup.html)
-
-Deep links: `matchup.html#a=iowa&b=ohio-state&site=home` (also accepts `home=` / `away=`).
-
-### Ratings & win model
-- **Displayed OVR / OFF / DEF** — TeamCrafters CFB27 (same as Season Sim / depth charts).
-- **Win %, spread, total** — `strength = 0.65·ESPN FPI + 0.35·SP+`; predicted margin = strength diff + 2.5 HFA (0 neutral); win% = Φ(margin / σ) with σ fitted on completed 2026 FBS games.
-- **Calibration** (see `data/matchup.json` → `meta.winModel.calibration`): rebuild with `python3 scripts/build_matchup_data.py` after refreshing the [CFB Team Hub](https://github.com/Coleslaw510/cfb-team-hub) snapshot.
-- Single sims reuse `CFBSim.simulateGame` from `js/sim.js`, steered so average scores track the FPI projection. Series mode aggregates many runs; full box scores stay on single sims.
-
-### Refresh matchup data
-```bash
-# From a checkout that also has ../cfb-team-hub/data/teams.json (or pass --hub)
-python3 scripts/build_matchup_data.py
-```
+**Live:** [https://coleslaw510.github.io/cfb-sim/](https://coleslaw510.github.io/cfb-sim/) · **Game Matchup:** [matchup.html](https://coleslaw510.github.io/cfb-sim/matchup.html)
 
 ---
 
-## How to run
+## What's new in this revamp
 
-```bash
-cd /workspace/cfb-sim
-python3 -m http.server 8765
+The whole app was rebuilt around a dark "broadcast" UI and a rewritten simulation core.
+
+| Area | Before | Now |
+|------|--------|-----|
+| Game engine | Score drawn from a rating curve, stats invented around it | **Drive-by-drive causal sim** — points, yards, first downs, TOP and the box score all come from the same possessions |
+| Favorites | Neutral 10-OVR favorites won ~88% | **79.7%** at 10 OVR, **87.3%** at 14 — upsets happen, blowouts still exist |
+| Poll | Recency-weighted poll that ranked 7–5 teams in the top 15 | **Résumé poll** — wins, quality wins, SOS; extra losses are taxed |
+| CFP seeding | Seeds 1–4 by poll order | **Seeds 1–4 = four highest-ranked conference champions** (the real rule), 5–8 host the first round |
+| Bowls | 40 slots for ~81 eligible teams | **42 bowls with conference tie-ins**, no same-conference or rematch pairings — everyone eligible gets a bid |
+| Schedule generator | Missed conference targets, same-week conflicts | Verified **828 games, 12 per team, 0 duplicate opponents, 0 same-week conflicts** across 2027–2031 |
+| Shop lineup | Newest purchase forced to #1 | **Best OVR always starts**, at every position, regardless of purchase order |
+| Shop access | Locked mid-season; cheapest player cost more than starting coins | Purchasable any time; **500 starting coins**, prices `15 + (ovr−39)² × 0.22` |
+| Mobile | Broken top bar, no bottom nav | Sticky top bar, **5-tab bottom nav**, sheets, and thumb-sized controls |
+
+---
+
+## Playing a dynasty
+
+The season screen is the hub:
+
+- **Hero card** — your rank, record, conference record, current phase, and the next opponent (with its poll rank).
+- **Action row** — `Sim Week N` (or the current postseason round), `Sim 4 weeks`, and `Sim rest of season`. Single-week sims open the box score automatically; bulk sims report back when they finish.
+- **Schedule** — every game with result chips; click a played game for the full box score. Your next game is highlighted. Before the season starts you can **swap non-conference opponents** (the replaced team takes a bye; only teams free that week are offered).
+- **Dynasty history** — archived seasons once you roll the year over.
+
+Five tabs sit at the bottom on phones and under the top bar on desktop:
+
+| Tab | Contents |
+|-----|----------|
+| **Season** | Hero, actions, last game, schedule, non-conference editor, history |
+| **Team** | Ratings (with shop boost), full depth chart with starters, shop players on the roster |
+| **League** | Conference standings (all 11 conferences) and the Top 25 |
+| **Stats** | Team stat tiles + season leaders, FBS passing/rushing/receiving boards, best offenses and defenses |
+| **Playoffs** | CFP picture (projection during the season, locked field after the CC games), bracket, and all 42 bowls |
+
+The menu (top right) holds the **All-Time Shop**, **All-Time Board**, **How it works**, roster shortcut, change team, reset season, and full reset.
+
+### Coins
+
+Coins are earned from season goals and **carry across seasons and teams**. A completed year pays once (tracked per year so it can't double-pay):
+
+| Goal | Coins |
+|------|-------|
+| 6 / 8 / 10 / 11 / 12 wins | 75 / 140 / 280 / 200 / 260 |
+| Undefeated regular season | 500 |
+| Conference championship game / win | 100 / 320 |
+| Bowl appearance / win | 70 / 200 |
+| CFP berth | 260 |
+| Each CFP win | 200 |
+| National championship | 1,200 |
+| Finish Top 25 / Top 10 / #1 | 140 / 260 / 400 |
+| Each win vs a Top 25 team | 60 |
+
+### All-Time Shop
+
+Real historical players only, ~1,315 across every FBS school, OVR 40–99 on the same scale as team ratings. Prices scale with OVR (`15 + (ovr−39)² × 0.22`): OVR 70 ≈ 226, 80 ≈ 385, 90 ≈ 587, 99 ≈ 807.
+
+Purchases are permanent and apply to your program only. They are inserted into the depth chart and **immediately re-sorted by OVR**, so buying a 92 when you already start a 96 makes the 92 the backup — the best player at each position always starts. Your team's offense/defense ratings get a boost proportional to the real lineup upgrade (weighted starter OVR delta × 1.6, capped at +18).
+
+---
+
+## Simulation engine
+
+Every game is simulated **possession by possession** (`js/sim.js`):
+
+1. Drive rates come from the two teams' `offense` and `defense` ratings:
+   `pTD = 0.242 + edge × 0.066`, `pFG = 0.128 + edge × 0.007`, `pTO = 0.104 − edge × 0.007`, where `edge = (off − oppDef) / 10`.
+2. Home field adds a small bump to the home offense (≈ 2.4 points); neutral-site games get none.
+3. Each drive produces points, yards, a first down or two, and a quarter — so **quarters always sum to the final score** and the box score is a byproduct of the drives rather than a separate invention.
+4. College OT: equal possessions from the 25; from the third period on, two-point tries only. No 10-point "OT" margins.
+5. Leaders (pass/rush/rec) are drawn from the actual depth chart of each team, with the roster loaded for every FBS participant.
+
+Measured output over 4,000 neutral games: **56.6 combined points**, home teams win **53.2%** of even matchups, and neutral favorites win **50.4 / 64.1 / 73.5 / 79.7 / 87.3 / 95.8%** at OVR gaps of 0 / 4 / 8 / 10 / 14 / 20.
+
+RNG is seeded from `eventId + week + seasonSeed`, so a season replays identically until you reset it.
+
+## Top 25
+
+The poll is résumé-first (`CFBSim.computeTop25`):
+
+```
+resume = (winPct × 0.62 + qualityWins × 0.26 + SOS × 0.12) × (0.80 + 0.20 × prestige)
+
+score  = resume × 100
+       + confStrength × 4 + marginScore × 3 + remainingStrength × 2 + apSeed × 2
+       + P4 hot/perfect bonuses + eyeTest
+       − badLossPenalty × 8 − lossTax
 ```
 
-Open [http://localhost:8765](http://localhost:8765).
+`lossTax = max(0, losses − 2) × 3.2`, which is what keeps 7–5 teams out of the top 15. Quality wins are weighted by opponent OVR, P4 status, and opponent win percentage, with diminishing returns on volume. Preseason AP rank is only a nudge.
 
-Progress is stored in `localStorage` (`cfb-sim-2026-v8`). Older `v1`–`v7` saves are migrated when possible (else cleared). Use **Reset season** to clear the current year (History stays). **Start next season** archives the completed year, rolls forward with the same rosters/ratings, and **generates a new regular-season schedule** (season 1 keeps the real 2026 ESPN slate).
+## Postseason
 
-## Features
+1. **Conference championships** — top two by conference standings in every conference with at least four teams (neutral site).
+2. **CFP field (12)** — auto bids: ACC, Big Ten, Big 12 and SEC champions plus the best-ranked Group of Six team; then at-large by poll until 12.
+3. **Seeds 1–4** are the four highest-ranked **conference champions** and get byes. Seeds 5–8 host the first round: 5v12, 6v11, 7v10, 8v9.
+4. **Quarterfinals and semifinals** rotate through the Cotton, Fiesta, Orange, Peach, Rose and Sugar Bowls; then the CFP National Championship.
+5. **Bowls** — every remaining team with six wins is placed into a 42-bowl pool with real conference tie-ins, skipping same-conference pairings and regular-season rematches. At-large bowls absorb any leftovers, so a typical season places every eligible team.
 
-1. FBS team picker (search + conference filter)
-2. Real 2026 regular-season schedule for season 1; **generated schedules** for later dynasty years
-3. **Real ESPN rosters** + **TeamCrafters CFB27 overalls (40–99)** on a depth chart sorted by OVR (QB / RB / WR / TE / OL / DL / LB / DB / K / P)
-4. **Sim next week** — simulates **all** FBS regular-season games that week
-5. Box score with **real player names** for pass / rush / rec leaders (from depth chart)
-6. Schedule pins **your next/current game** at the top (including bowls/CFP); matchups show **both teams’ OVRs** and **rank badges** (little number by logo)
-7. Click an opponent (or standings / Top 25 row) → that team’s **depth chart / OVRs / team overall**
-8. **Preseason:** edit **non-conference** matchups (conference games locked)
-9. Conference standings + retuned sim Top 25
-10. **Season stats** — **season totals** (Yds, TD, …); gold/silver/bronze medals **only on FBS leaders**; team tables use plain 1–2–3; class year (FR/SO/JR/SR/RS) on rows
-11. **Postseason:** conference championships → 12-team CFP → other bowls → championship
-12. End-of-season recap + **coin payouts** for season goals (incl. **beat Top 25** bonus)
-13. **All-Time Shop** on the main season screen (browse anytime; buy in pre-season / between seasons) and team picker — real historical CFB players (by team/position, OVR 40–99, coin cost) onto your depth chart
-14. **Start next season** (same ESPN base rosters + owned shop players, new generated schedule)
-15. **History** tab — archived years (record, conf, rank, bowl/CFP)
-16. Persist / reset (History, coins, and owned shop players preserved)
+## Schedules
 
-## Data sources
+Season 1 uses the scraped **2026 ESPN slate** (892 games). Later seasons are generated (`CFBSim.generateSeasonSchedule`):
+
+- Protected rivalries first (Michigan–Ohio State, Alabama–Auburn, Iowa–Iowa State, Texas–Oklahoma, USC–UCLA, Georgia–Florida, the Egg Bowl, and ~45 more; a few are neutral site).
+- Conference game targets: **Big Ten / Big 12 / SEC 9**, **ACC 8** (17 teams), American / CUSA / MAC / Mountain West / Sun Belt **8**, **Pac-12 7**, Independents 0.
+- Remaining slots filled with cross-conference FBS opponents, with an FCS tune-up only when the numbers require it.
+- Games are assigned by per-week maximal matching, so no team ever plays twice in a week and no pairing repeats.
+
+Verified across 2027–2031 and multiple seeds: **828 games, 138 teams, 12 games each, 0 duplicate opponents, 0 same-week conflicts**.
+
+## Data
 
 | What | Source |
 |------|--------|
-| FBS conferences & membership | `sports.core.api.espn.com` … `/seasons/2026/types/2/groups/80/children` |
+| Conferences & membership | `sports.core.api.espn.com` … `/seasons/2026/types/2/groups/80/children` |
 | Team metadata & logos | `site.api.espn.com/apis/site/v2/sports/football/college-football/teams/{id}` |
-| 2026 schedules | `…/teams/{id}/schedule?season=2026` (regular season only, `seasontype=2`) |
-| Rosters | `…/teams/{id}/roster` → stored as `data/rosters/{id}.json` (lazy-loaded) |
-| Strength / player OVRs | TeamCrafters CFB27 published rosters (https://www.teamcrafters.net/rosters/CFB27), version **10-02-26** |
+| 2026 schedules | `…/teams/{id}/schedule?season=2026` (regular season only) |
+| Rosters | `…/teams/{id}/roster` → `data/rosters/{id}.json` (lazy-loaded) |
+| Player & team OVRs | TeamCrafters CFB27 published rosters, drop **10-02-26** |
+| All-time shop | `data/alltime-players.json` (`scripts/build_alltime_catalog.py`) |
 
-**Do not invent teams or games** — schedules and rosters are scraped from ESPN. Non-FBS opponents that appear on FBS schedules are stubbed with lower ratings. Bowl / CFP matchups are generated by the sim’s selection rules (below), using real bowl names.
-
-Rebuild data:
+Rebuild:
 
 ```bash
 python3 scripts/build_data.py
-python3 scripts/integrate_teamcrafters_ovr.py   # merge CFB27 OVRs onto ESPN rosters
-```
-
-## Ratings method
-
-FBS **team** `offense` / `defense` / `overall` and per-player **`ovr` (40–99)** come from the published **TeamCrafters CFB27** database (same scale as the All-Time Shop):
-
-- Source: https://www.teamcrafters.net/rosters/CFB27 (roster drop **10/2/26**).
-- Players matched onto ESPN roster names by **name + team + position** (jersey helps); see `data/teamcrafters/merge-report.json`.
-- Unmatched ESPN roster names keep a conservative class-based estimate (~64–72) so every depth slot has an OVR.
-- Non-FBS schedule stubs stay on the older low stub band (≈48–58).
-- Rebuild OVRs after an ESPN roster refresh: `python3 scripts/integrate_teamcrafters_ovr.py`
-
-All-Time Shop purchases still apply a capped soft boost on top of these ratings.
-
-## Simulation method
-
-Each game is a **drive-based probabilistic model**:
-
-1. Expected points from offense vs opponent defense (+ home-field ≈ 2.2 pts unless neutral). Tuned for modern FBS (~27 PPG / ~55 combined) — slightly under the prior ~29/58 peak.
-2. ~11–14 drives per team → TD / FG / turnover / punt outcomes.
-3. **College OT** if tied: equal possessions each period from the ~25 (FG/TD); from 3OT onward, 2-point tries only. Margins stay realistic (no “lost by 10 in OT”).
-4. Box stats (pass/rush yards, C/A, turnovers, 3rd downs, TOP) derived from score + rating differential with seeded noise.
-5. Skill leaders use **depth-chart names** when a roster is loaded (QB1 / RB1–2 / WR1–2 / TE); otherwise generic placeholders.
-
-RNG is seeded per `eventId + week + seasonSeed` so a season is reproducible until reset.
-
-## Depth charts
-
-Rosters are stored compactly per team (`name`, `jersey`, `position`, `class`, **`ovr`**). Player overalls are merged from the published **TeamCrafters CFB27** roster (latest used: **10/2/26** at https://www.teamcrafters.net/rosters/CFB27) by matching **name + team + position** onto ESPN players; unmatched ESPN names get a conservative class-based estimate (≈64–72). Depth order within each bucket is **OVR descending**. Team `offense` / `defense` / `overall` also come from TeamCrafters team ratings when mapped. All-Time Shop OVRs use the same 40–99 scale and still soft-boost your school after purchase.
-
-## Top 25 formula
-
-Retuned so strong **Power conference / Notre Dame** résumés and **quality wins** beat empty cupcake blowouts.
-
-For each FBS team after the latest simmed week:
-
-```
-score =
-  winPct×26
-  + confStrength×20
-  + qualityWins×24
-  + SOS×16
-  + marginScore×6
-  + remainingOppStr×4
-  + apSeed×4
-  + P4 hot/perfect bonuses
-  − bad-loss penalty
-```
-
-| Term | Meaning |
-|------|---------|
-| **winPct** | Overall win percentage (regular season + conf championships). |
-| **confStrength** | Conference win% × prestige. Prestige: **P4 + Notre Dame = 1.0**, G6 ≈ 0.55, other ≈ 0.45. |
-| **qualityWins** | Wins vs high-`overall` / P4 / winning opponents (e.g. beating an OSU-caliber team lands hard). Soft-capped so volume alone doesn’t runaway. |
-| **SOS** | Mean opponent overall of games already played (0–1). |
-| **marginScore** | Soft `tanh` of avg margin / 14 — **blowouts vs cupcakes don’t dominate**. |
-| **remainingOppStr** | Mean remaining opponent overall (light). |
-| **apSeed** | Soft preseason AP memory (rank 1 → ~1.0, unranked → 0.15). |
-| **P4 bonuses** | Small bump for ≥9-game P4/ND teams at ≥.900 / undefeated. |
-| **bad-loss penalty** | Extra hit for losses to weak non-P4 teams. |
-
-**Sanity targets**
-
-- 11–1 Big Ten with a top-tier win (e.g. Ohio State) → roughly **top 8–12** (often higher).
-- Undefeated P4 / ND → typically **top 5**.
-- 9–3 G5 with huge margins → should **not** leapfrog elite P4 résumés without extraordinary SOS / quality wins.
-
-## Postseason selection rules (2026 CFP format)
-
-After the regular season:
-
-### 1. Conference championships
-For each conference with ≥ 4 teams (except Independents), `#1` vs `#2` by conference standings (neutral site). Winner is that conference’s champion.
-
-### 2. 12-team CFP field
-Matches the **2026–27** real format (simplified ranking proxy = sim Top 25):
-
-| Bid | Rule |
-|-----|------|
-| Auto | ACC, Big Ten, Big 12, and SEC **champions** |
-| Auto | Highest-ranked team from the Group of 6 (American, CUSA, MAC, Mountain West, Pac-12, Sun Belt) — champ **or** at-large within G6 |
-| At-large | Next highest-ranked teams until the field has **12** |
-
-- Seeds **1–4** (by sim poll) earn first-round **byes**.
-- First round (campus sites): **5v12, 6v11, 7v10, 8v9** (higher seed home).
-- Quarterfinals / semifinals rotate among real CFP bowls: **Cotton, Fiesta, Orange, Peach, Rose, Sugar**.
-- **CFP National Championship** crowns the winner.
-
-### 3. Other bowls
-FBS teams with **≥ 6 wins** not in the CFP are paired into a curated set of real bowls (Citrus, ReliaQuest, Alamo, Holiday, Texas, Gator, Music City, Las Vegas, Sun, Liberty, Duke’s Mayo, Fenway, Independence, Military, Pinstripe, Pop-Tarts, Armed Forces, Birmingham, Hawaiʻi, New Mexico).
-
-You can sim postseason **round by round** or click **Sim rest of postseason**.
-
-## End-of-season recap
-
-When the championship (or final postseason step) is done, a recap card shows e.g.:
-
-> **Alabama 9–4 (6–2 SEC). Won Fiesta Bowl.**
-
-Including conference record, final Top 25 rank (if any), bowl/CFP result, and an optional “best win” line.
-
-## Schedule coverage (data pull)
-
-- Season year: **2026**
-- FBS teams: **138** across 11 conferences
-- Unique regular-season games: **~892**
-- Rosters: one JSON per FBS team under `data/rosters/` (OVRs via `scripts/integrate_teamcrafters_ovr.py`)
-- TeamCrafters dump/docs: `data/teamcrafters/` (published CFB27 10-02-26 pages only)
-- Weeks: ESPN calendar Weeks **1–15** (Week 14 may be empty; late / championship Saturday games may land in Week 15)
-
-The simulator **ignores real 2026 scores** and always re-sims from Week 1.
-
-## Season stats
-
-Every simmed box score attributes pass / rush / receiving lines to **depth-chart roster players** (when the roster JSON is loaded). The sim now loads FBS rosters for both sides of every game so names stay real across the league.
-
-The **Season stats** tab shows:
-
-- Your team’s cumulative leaders as **season totals** (Yds, TD, C/A, …) with class year
-- FBS leaders boards ranked by **total yards** (min-game qualifiers); **medals only here**
-
-Stats are derived from stored box scores in `localStorage` (`cfb-sim-2026-v8`) — no separate counter to reset beyond **Reset season**.
-
-
-## Multi-year schedule generation
-
-**Season 1** (year 2026 for a new save) always uses the scraped **ESPN 2026** regular-season slate.
-
-**Later seasons** (`Start next season`) call `CFBSim.generateSeasonSchedule` and store the result on the save (`generatedSchedule`). Rules:
-
-1. **Rivalries** — a built-in list of protected games (Michigan–Ohio State, Alabama–Auburn, Iowa–Iowa State, Texas–Oklahoma, USC–UCLA, Georgia–Florida, Egg Bowl, Army–Navy, and a wider P4/G5 set). Applied when both teams exist. Same-conference rivals count toward conference games; cross-conference rivals are non-conference. A few (Red River, Florida–Georgia, Army–Navy) are marked neutral.
-2. **Conference game counts** — targets match the **2026 data modes**: Big Ten / Big 12 / SEC **9**, ACC **9**, American / CUSA / MAC / MW / Sun Belt **8**, Pac-12 **7**, Independents **0**. Soft ±1 overflow is allowed so teams are not left short when rivalry clusters would otherwise strand them.
-3. **Non-conference** — remaining slots (typical total **12** games) filled with FBS opponents from other conferences (rating-aware mix), plus occasional FCS from the stub pool in the data file.
-4. **Home/away** — roughly even; home designation flips by year seed when balance is close. No opponent twice in one season (except via the protected-rivalry list if ever needed — currently pairs are unique).
-5. **Weeks** — structure similar to ESPN (weeks 1–15); non-conf tends early, conference mid/late, bye weeks OK; never two games for one team in the same week.
-
-Rosters are **not** aged yet; class year is stored and displayed for future advancement.
-
-
-
-## Coin economy & All-Time Shop
-
-Open the **All-Time Shop** from the **main season screen** (**Browse All-Time Shop** / topbar **All-Time Shop**), the **team picker**, or **between seasons** (after the recap, before **Start next season**). Mid-season opens are browse-only; purchases stay available in pre-season (starting coins) and between seasons. Between-season flow is unchanged.
-
-### Coins
-- Starting balance: **250** coins on a new save.
-- Season goals pay out once per completed year (stored under `claimedGoals` so they cannot double-pay). Payouts are raised so **after ~3 seasons** you can buy well above a 76 OVR.
-- Goals include win thresholds (6/8/10/11/12+), undefeated regular season, conference championship appearance/win, bowl appearance/win, CFP berth, each CFP win, national title, finishing Top 25 / Top 10 / #1, and **+60 coins per win vs a Top 25 team** (rank entering that week / AP seed).
-- Balance and owned players persist across seasons in `localStorage` (`cfb-sim-2026-v8`).
-
-### Shop catalog
-- Real historical CFB players only (no invented names), browsable by school and position.
-- Coverage: all current FBS schools; **dozens** of legends for Power programs + Notre Dame; solid G5 sets; lighter lists elsewhere (~1,300+ players total — see `data/alltime-players.json`). Iowa has deep post-2000 skill + elite OL coverage for Hawkeye fans.
-- Each player has video-game-style **OVR 40–99** and a **coin cost** scaled to OVR: `round(8 + (ovr-39)² × 0.22)` (e.g. OVR 76 ≈ 309, OVR 85 ≈ 474, OVR 90 ≈ 580, OVR 99 ≈ 800).
-
-### Purchase behavior
-- Buying a player adds them to **your** team's roster only (ESPN rosters remain the default for every other school).
-- They are inserted at **#1 on the depth chart** for their position (existing players shift down; nobody is deleted).
-- Soft **rating boost** on your offense/defense from owned OVRs (capped) so purchases affect sim outcomes without breaking the engine.
-- Architecture: `js/roster-engine.js` is shared so a future **Recruiting mode** can reuse insert/boost rules with different eligibility.
-
-Rebuild the catalog:
-
-```bash
+python3 scripts/integrate_teamcrafters_ovr.py
 python3 scripts/build_alltime_catalog.py
+python3 scripts/build_matchup_data.py
 ```
+
+## Saves
+
+Progress lives in `localStorage` under **`cfb-sim-2026-v9`**. Saves from `v1`–`v8` are migrated on first load (the old key is left in place as a backup). A full season is about **1.8 MB**; the key is rewritten after each week.
+
+- **Reset season** clears the current year's games, keeps coins, shop players and history.
+- **Start next season** archives the year, generates the new schedule, and keeps your roster and shop players.
+- **Full reset** deletes everything in this browser.
+
+## Game Matchup
+
+Standalone tool for any two of the 138 FBS teams: home/away/neutral, ratings, roster previews, win probability, a single drive-sim box score, and a series mode (10 / 100 / 1,000 / 10,000 games) with head-to-head record, average score and margin distribution. Deep links: `matchup.html#a=iowa&b=ohio-state&site=home`.
+
+## All-Time Board
+
+Finish a season → **Submit to board** on the recap. The entry is saved locally immediately; confirming the prefilled GitHub issue (label `leaderboard`) lets an Action merge it into [`data/leaderboard.json`](data/leaderboard.json) for everyone.
 
 ## Limitations
 
 - No play-by-play, injuries, weather, or coaching.
-- Depth order is **OVR-based** (not an official coach’s depth chart); some name mismatches vs TeamCrafters remain.
-- Top 25 is a homemade poll, not AP / CFP committee voters.
-- Logo hotlinking depends on ESPN CDN availability.
-- If ESPN has not published a team’s full slate or roster, gaps are whatever the API returned.
+- Rosters do not age yet — the shop is the progression system by design.
+- The Top 25 is a homemade résumé poll, not AP or CFP committee voters.
+- Bowl tie-ins are approximate; brand size does not decide bowl placement.
+- Logo hotlinking depends on the ESPN CDN.
 
 ## License / attribution
 
-Schedules, ESPN rosters, team names, and logos © their respective owners / ESPN. CFB27-style overalls sourced from published TeamCrafters roster pages (https://www.teamcrafters.net/rosters/CFB27). This project is an unofficial fan tool for personal/educational use.
-
-## All-Time Leaderboard
-
-Public greatest-seasons board (never cleared by Full Reset):
-
-1. Finish a season → **Submit to All-Time Board** on the recap (optional coach name).
-2. The season is saved on your device immediately.
-3. Confirm the prefilled **GitHub issue** (label `leaderboard`) — a GitHub Action merges it into [`data/leaderboard.json`](data/leaderboard.json).
-4. Anyone can browse via **Leaderboard** (top bar, team picker, or season tab). Click a row for roster + schedule detail.
-
-Anti-spam: must complete a season; GitHub login to publish; basic record sanity checks.
-
+Schedules, rosters, team names and logos © ESPN and their respective owners. CFB27-style overalls sourced from published TeamCrafters roster pages. Unofficial fan project for personal/educational use.

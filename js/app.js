@@ -1,9 +1,30 @@
+/* CFB Dynasty — app controller (UI, state, sim driver) */
 (function () {
   "use strict";
 
-  const STORAGE_KEY = "cfb-sim-2026-v8";
-  const LEGACY_KEYS = ["cfb-sim-2026-v1", "cfb-sim-2026-v2", "cfb-sim-2026-v3", "cfb-sim-2026-v4", "cfb-sim-2026-v5", "cfb-sim-2026-v6", "cfb-sim-2026-v7"];
+  const STORAGE_KEY = "cfb-sim-2026-v9";
+  const LEGACY_KEYS = [
+    "cfb-sim-2026-v1", "cfb-sim-2026-v2", "cfb-sim-2026-v3", "cfb-sim-2026-v4",
+    "cfb-sim-2026-v5", "cfb-sim-2026-v6", "cfb-sim-2026-v7", "cfb-sim-2026-v8",
+  ];
+  const POS_ORDER = ["QB", "RB", "WR", "TE", "OL", "DL", "LB", "DB", "K", "P"];
+  const POS_LABEL = {
+    QB: "Quarterbacks", RB: "Running backs", WR: "Wide receivers", TE: "Tight ends",
+    OL: "Offensive line", DL: "Defensive line", LB: "Linebackers", DB: "Secondary",
+    K: "Kickers", P: "Punters",
+  };
+  const ROUND_LABEL = {
+    "conf-champ": "Conference championships",
+    "cfp-first": "CFP first round",
+    "bowl": "Bowl season",
+    "cfp-quarters": "CFP quarterfinals",
+    "cfp-semis": "CFP semifinals",
+    "cfp-championship": "National championship",
+  };
+  const ROUND_ORDER = ["cfp-first", "cfp-quarters", "cfp-semis", "cfp-championship"];
+
   let DATA = null;
+  let ALLTIME = null;
 
   function createFreshState() {
     return {
@@ -12,122 +33,149 @@
       currentWeek: 1,
       results: {},
       seasonSeed: Date.now() % 1e9,
-      phase: "regular", // regular | conf-champ | cfp-first | bowls | cfp-quarters | cfp-semis | cfp-championship | complete
-      postseason: null, // built package + generated games
-      history: [], // archived seasons { year, teamId, teamName, record, confRecord, finalRank, bowlResult, note }
-      generatedSchedule: null, // { year, schedules, games } for seasonYear > 2026
-      // Coin economy + All-Time Shop (between seasons). Recruiting can reuse owned/roster engine later.
-      coins: typeof CFBEconomy !== "undefined" ? CFBEconomy.STARTING_COINS : 100,
-      ownedPlayerIds: [], // catalog ids permanently on user's program
-      claimedGoals: {}, // { [seasonYear]: [goalId, ...] } — prevents double-pay
-      lastSeasonPayout: null, // { year, total, lines }
-      // Preseason non-conference edits: { [week]: { opponentId, homeAway } }
+      phase: "regular",
+      postseason: null,
+      history: [],
+      generatedSchedule: null,
+      coins: typeof CFBEconomy !== "undefined" ? CFBEconomy.STARTING_COINS : 500,
+      ownedPlayerIds: [],
+      claimedGoals: {},
+      lastSeasonPayout: null,
       nonConfOverrides: {},
+      createdAt: new Date().toISOString(),
     };
   }
 
   let state = createFreshState();
+  let currentView = "mode";
+  let activeTab = "season";
+  let leagueSub = "standings";
+  let statsSub = "team";
+  let leagueConf = null;
+  let shopFilter = { q: "", teamId: "", pos: "", sort: "ovr", afford: false, limit: 60, seen: false };
+  let boardCache = { entries: [], updatedAt: null, sort: "score", selectedId: null, loaded: false };
+  let boostCache = { key: null, boost: null };
 
-  let ALLTIME = null; // { players, teams, ... } catalog
-  let shopFilter = { q: "", teamId: "", pos: "", sort: "ovr" };
-  /** Where the shop was opened from: "recap" (between seasons) | "picker" | "season" (main season screen). */
-  let shopReturn = "recap";
-  /** Where leaderboard was opened from: "picker" | "season" | "top". */
-  let leaderboardReturn = "picker";
-  let leaderboardCache = { public: [], updatedAt: null, sort: "score", selectedId: null };
-
-  const rosterCache = {}; // teamId -> roster json
+  const rosterPromises = new Map();
+  const rosterData = new Map();
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+  /* ------------------------------------------------------------------ */
+  /* Small utilities                                                     */
+  /* ------------------------------------------------------------------ */
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
+  function recStr(w, l) { return w + "–" + l; }
+  function pct(w, l) { const g = w + l; return g ? (w / g).toFixed(3).replace(/^0/, "") : ".000"; }
+  function signed(n, digits) {
+    const v = Number(n) || 0;
+    const s = v.toFixed(digits == null ? 1 : digits);
+    return v > 0 ? "+" + s : s;
+  }
+  function fmtDate(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+  function logoFor(id) {
+    const t = DATA && DATA.teams[id];
+    return (t && t.logo) || "https://a.espncdn.com/i/teamlogos/ncaa/500/" + id + ".png";
+  }
+  function teamName(id) {
+    const t = DATA && DATA.teams[id];
+    if (!t) return "TBD";
+    return t.shortName || t.name || "TBD";
+  }
+  function teamFull(id) {
+    const t = DATA && DATA.teams[id];
+    return t ? t.name : "TBD";
+  }
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  }
   function toast(msg) {
     const el = $("#toast");
+    if (!el) return;
     el.textContent = msg;
     el.hidden = false;
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => { el.hidden = true; }, 2400);
+    toast._t = setTimeout(() => { el.hidden = true; }, 2600);
   }
+  function busy(label, detail) {
+    const el = $("#busy");
+    $("#busyLabel").textContent = label || "Working…";
+    $("#busyDetail").textContent = detail || "";
+    el.hidden = false;
+  }
+  function busyDetail(text) { $("#busyDetail").textContent = text || ""; }
+  function busyOff() { $("#busy").hidden = true; }
 
+  /* ------------------------------------------------------------------ */
+  /* Persistence                                                         */
+  /* ------------------------------------------------------------------ */
   function save() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (e) {
+      console.warn("save failed", e);
+      toast("Save failed — storage full. Try a full reset.");
+    }
   }
 
   function load() {
     try {
       let raw = localStorage.getItem(STORAGE_KEY);
-      let migrated = false;
       if (!raw) {
-        // Prefer newest legacy (v3) if present
         for (let i = LEGACY_KEYS.length - 1; i >= 0; i--) {
           const legacy = localStorage.getItem(LEGACY_KEYS[i]);
-          if (legacy) {
-            raw = legacy;
-            migrated = true;
-            break;
-          }
+          if (legacy) { raw = legacy; break; }
         }
       }
-      LEGACY_KEYS.forEach((k) => localStorage.removeItem(k));
       if (!raw) return;
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") {
-        state = Object.assign(state, parsed);
-        if (!Array.isArray(state.history)) state.history = [];
-        if (!state.seasonYear) state.seasonYear = 2026;
-        if (!state.generatedSchedule) state.generatedSchedule = null;
-        if (!Array.isArray(state.ownedPlayerIds)) state.ownedPlayerIds = [];
-        if (!state.claimedGoals || typeof state.claimedGoals !== "object") state.claimedGoals = {};
-        if (typeof state.coins !== "number" || !Number.isFinite(state.coins)) {
-          state.coins = typeof CFBEconomy !== "undefined" ? CFBEconomy.STARTING_COINS : 100;
-        }
-        if (!state.lastSeasonPayout) state.lastSeasonPayout = null;
-        if (!state.nonConfOverrides || typeof state.nonConfOverrides !== "object") state.nonConfOverrides = {};
-        if (migrated) {
-          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) { /* ignore */ }
-        }
-      }
-    } catch (_) { /* ignore */ }
+      if (!parsed || typeof parsed !== "object") return;
+      state = Object.assign(createFreshState(), parsed);
+      if (!Array.isArray(state.history)) state.history = [];
+      if (!Array.isArray(state.ownedPlayerIds)) state.ownedPlayerIds = [];
+      if (!state.claimedGoals || typeof state.claimedGoals !== "object") state.claimedGoals = {};
+      if (!state.nonConfOverrides || typeof state.nonConfOverrides !== "object") state.nonConfOverrides = {};
+      if (!state.results || typeof state.results !== "object") state.results = {};
+      if (typeof state.coins !== "number" || !isFinite(state.coins)) state.coins = 500;
+      if (!state.phase) state.phase = "regular";
+      if (!state.seasonYear) state.seasonYear = 2026;
+    } catch (e) {
+      console.warn("load failed", e);
+    }
   }
 
-  function team(id) {
-    return DATA.teams[id];
-  }
+  /* ------------------------------------------------------------------ */
+  /* Data access                                                         */
+  /* ------------------------------------------------------------------ */
+  function team(id) { return DATA && DATA.teams ? DATA.teams[id] : null; }
+  function fbsTeams() { return DATA.fbsTeamIds.map((id) => DATA.teams[id]).filter(Boolean); }
+  function resultsList() { return Object.values(state.results || {}); }
+  function maxWeek() { return Math.max.apply(null, DATA.weeks.map((w) => w.week)); }
+  function isUserGame(g) { return String(g.homeId) === String(state.teamId) || String(g.awayId) === String(state.teamId); }
 
-  function fbsTeams() {
-    return DATA.fbsTeamIds.map((id) => DATA.teams[id]);
-  }
-
-  function resultsList() {
-    return Object.values(state.results);
-  }
-
-  function maxWeek() {
-    return Math.max(...DATA.weeks.map((w) => w.week));
-  }
-
-  /** Season 1 (2026) uses ESPN data; later years use generatedSchedule. */
-  function usesGeneratedSchedule() {
-    return (state.seasonYear || 2026) > 2026;
-  }
+  function usesGeneratedSchedule() { return (state.seasonYear || 2026) > 2026; }
 
   function ensureGeneratedSchedule() {
-    if (!usesGeneratedSchedule()) {
-      state.generatedSchedule = null;
-      return null;
-    }
-    if (
-      state.generatedSchedule &&
-      state.generatedSchedule.year === state.seasonYear &&
-      state.generatedSchedule.schedules &&
-      state.generatedSchedule.games
-    ) {
+    if (!usesGeneratedSchedule()) { state.generatedSchedule = null; return null; }
+    if (state.generatedSchedule && state.generatedSchedule.year === state.seasonYear &&
+        state.generatedSchedule.games && state.generatedSchedule.schedules) {
       return state.generatedSchedule;
     }
     const pack = CFBSim.generateSeasonSchedule({
       teams: DATA.teams,
       fbsTeamIds: DATA.fbsTeamIds,
       year: state.seasonYear,
-      seasonSeed: state.seasonSeed ^ CFBSim.hashSeed("sched|" + state.seasonYear),
+      seasonSeed: (state.seasonSeed ^ CFBSim.hashSeed("sched|" + state.seasonYear)) >>> 0,
     });
     state.generatedSchedule = {
       year: pack.year,
@@ -138,378 +186,545 @@
     return state.generatedSchedule;
   }
 
-  function baseSchedules() {
-    if (!usesGeneratedSchedule()) return DATA.schedules;
-    const pack = ensureGeneratedSchedule();
-    return (pack && pack.schedules) || DATA.schedules;
-  }
-
   function baseGames() {
-    if (!usesGeneratedSchedule()) return DATA.games;
-    const pack = ensureGeneratedSchedule();
-    return (pack && pack.games) || DATA.games;
+    if (usesGeneratedSchedule()) {
+      const pack = ensureGeneratedSchedule();
+      if (pack) return pack.games;
+    }
+    return DATA.games;
   }
 
-  /** Conference game if both sides share the user's conference (or flagged isConf). */
-  function isConferenceGameFor(teamId, g) {
-    if (!g) return false;
-    if (g.isConf) return true;
-    const me = DATA.teams[teamId];
-    if (!me) return false;
-    const oppId = g.opponentId != null
-      ? g.opponentId
-      : (g.homeId === teamId ? g.awayId : g.homeId);
-    const opp = DATA.teams[oppId];
-    if (!opp || !opp.isFbs || !me.isFbs) return false;
-    if (me.conferenceId === "18" || opp.conferenceId === "18") return false; // independents
-    return String(me.conferenceId) === String(opp.conferenceId);
+  let activeCache = { key: null, games: null, schedules: null };
+  function activeKey() {
+    return [state.seasonYear, usesGeneratedSchedule() ? "gen" : "base",
+      JSON.stringify(state.nonConfOverrides || {})].join("|");
   }
 
-  function cloneGame(g) {
-    return Object.assign({}, g);
-  }
-
-  /**
-   * Apply user's preseason non-conference opponent swaps onto schedules + games.
-   * Old opponent gets a bye that week; new opponent drops their same-week game (bye).
-   */
-  function applyNonConfOverrides(schedulesIn, gamesIn) {
-    const overrides = state.nonConfOverrides || {};
-    const keys = Object.keys(overrides);
-    if (!keys.length || !state.teamId) {
-      return { schedules: schedulesIn, games: gamesIn };
-    }
-    const tid = String(state.teamId);
-    const schedules = {};
-    for (const id of Object.keys(schedulesIn)) {
-      schedules[id] = (schedulesIn[id] || []).map(cloneGame);
-    }
-    let games = (gamesIn || []).map(cloneGame);
-
-    function removeEventEverywhere(eventId) {
-      for (const id of Object.keys(schedules)) {
-        schedules[id] = (schedules[id] || []).filter((x) => String(x.eventId) !== String(eventId));
-      }
-      games = games.filter((x) => String(x.eventId) !== String(eventId));
-    }
-
-    function pushTeamView(sched, eventId, date, week, homeAway, neutralSite, homeId, awayId, oppId, name, shortName) {
-      const opp = DATA.teams[oppId] || {};
-      sched.push({
-        eventId,
-        date,
-        week,
-        homeAway,
-        neutralSite: !!neutralSite,
-        opponentId: oppId,
-        opponentName: opp.name || "Opponent",
-        opponentAbbr: opp.abbreviation || "OPP",
-        homeId,
-        awayId,
-        name,
-        shortName,
-        generated: true,
-        isConf: false,
-      });
-    }
-
-    // Overrides keyed by week string for user's non-conf slots
-    for (const weekKey of keys) {
-      const ov = overrides[weekKey];
-      if (!ov || !ov.opponentId) continue;
-      const week = Number(weekKey);
-      if (!Number.isFinite(week)) continue;
-      const newOppId = String(ov.opponentId);
-      if (newOppId === tid) continue;
-
-      const mineList = schedules[tid] || [];
-      const mineIdx = mineList.findIndex(
-        (x) => Number(x.week) === week && !isConferenceGameFor(tid, x)
-      );
-      if (mineIdx < 0) continue;
-      const orig = mineList[mineIdx];
-      const homeAway = ov.homeAway || orig.homeAway || "home";
-      const neutralSite = !!ov.neutralSite;
-
-      // Remove user's original matchup that week
-      removeEventEverywhere(orig.eventId);
-
-      // Drop new opponent's same-week game if any
-      const newOppSched = schedules[newOppId] || (schedules[newOppId] = []);
-      const conflict = newOppSched.find((x) => Number(x.week) === week);
-      if (conflict) removeEventEverywhere(conflict.eventId);
-
-      const homeId = homeAway === "away" ? newOppId : tid;
-      const awayId = homeAway === "away" ? tid : newOppId;
-      const homeT = DATA.teams[homeId] || {};
-      const awayT = DATA.teams[awayId] || {};
-      const name = (awayT.name || "Away") + (neutralSite ? " vs " : " at ") + (homeT.name || "Home");
-      const shortName =
-        (awayT.abbreviation || "AWAY") + (neutralSite ? " vs " : " @ ") + (homeT.abbreviation || "HOME");
-      const newEventId = "ncedit-" + tid + "-w" + week + "-" + newOppId;
-      const date = orig.date;
-
-      games.push({
-        eventId: newEventId,
-        date,
-        week,
-        homeId,
-        awayId,
-        neutralSite,
-        name,
-        shortName,
-        homeIsFbs: !!(DATA.teams[homeId] && DATA.teams[homeId].isFbs),
-        awayIsFbs: !!(DATA.teams[awayId] && DATA.teams[awayId].isFbs),
-        generated: true,
-        isConf: false,
-        nonConfEdit: true,
-      });
-
-      if (!schedules[tid]) schedules[tid] = [];
-      pushTeamView(
-        schedules[tid],
-        newEventId,
-        date,
-        week,
-        homeAway === "away" ? "away" : "home",
-        neutralSite,
-        homeId,
-        awayId,
-        newOppId,
-        name,
-        shortName
-      );
-      if (DATA.teams[newOppId] && DATA.teams[newOppId].isFbs) {
-        if (!schedules[newOppId]) schedules[newOppId] = [];
-        pushTeamView(
-          schedules[newOppId],
-          newEventId,
-          date,
-          week,
-          homeAway === "away" ? "home" : "away",
-          neutralSite,
-          homeId,
-          awayId,
-          tid,
-          name,
-          shortName
-        );
-      }
-      schedules[tid].sort((a, b) => a.week - b.week || String(a.date).localeCompare(String(b.date)));
-      if (schedules[newOppId]) {
-        schedules[newOppId].sort((a, b) => a.week - b.week || String(a.date).localeCompare(String(b.date)));
-      }
-    }
-
-    games.sort((a, b) => a.week - b.week || String(a.date).localeCompare(String(b.date)));
-    return { schedules, games };
-  }
-
-  function activeSchedules() {
-    const base = baseSchedules();
-    return applyNonConfOverrides(base, baseGames()).schedules;
-  }
-
+  /** Base games with the user's non-conference swaps applied. */
   function activeGames() {
-    const baseS = baseSchedules();
-    return applyNonConfOverrides(baseS, baseGames()).games;
+    const key = activeKey();
+    if (activeCache.key === key) return activeCache.games;
+    const base = baseGames();
+    const ov = state.nonConfOverrides || {};
+    const hasOv = Object.keys(ov).length && state.teamId;
+    const games = hasOv
+      ? base.map((g) => {
+          const o = ov[g.eventId];
+          if (!o) return g;
+          const mineHome = String(g.homeId) === String(state.teamId);
+          const opp = DATA.teams[o.opponentId];
+          const patch = mineHome
+            ? { awayId: o.opponentId, awayIsFbs: !!(opp && opp.isFbs) }
+            : { homeId: o.opponentId, homeIsFbs: !!(opp && opp.isFbs) };
+          return Object.assign({}, g, patch);
+        })
+      : base;
+    activeCache = { key, games, schedules: null };
+    return games;
   }
 
-  function isPreseasonEditable() {
-    return (
-      !!state.teamId &&
-      state.phase === "regular" &&
-      Object.keys(state.results || {}).length === 0
-    );
-  }
-
-  function classBadge(c) {
-    const n = CFBSim.normalizeClass(c);
-    if (!n) return "";
-    return `<span class="class-badge" title="Class year">${escapeHtml(n)}</span>`;
-  }
-
-  /** Results for poll as of entering `week` (regular-season games with week < week). */
-  function resultsBeforeWeek(week) {
-    return resultsList().filter((g) => {
-      if (g.round || g.bowl) return false;
-      const w = Number(g.week);
-      return Number.isFinite(w) && w < week;
-    });
-  }
-
-  /** Map of teamId -> rank (1–25) for a poll computed with given results / asOfWeek. */
-  function pollRankMap(results, asOfWeek) {
-    const poll = CFBSim.computeTop25(
-      DATA.fbsTeamIds,
-      DATA.teams,
-      results,
-      activeSchedules(),
-      asOfWeek
-    );
-    const map = {};
-    for (const row of poll) {
-      if (row.rank <= 25) map[row.id] = row.rank;
-    }
-    return map;
-  }
-
-  function latestPollRanks() {
-    return pollRankMap(resultsList(), currentPollWeek());
-  }
-
-  /**
-   * Opponent rank badge for a schedule game.
-   * Completed: sim poll entering that week (AP seed if no games yet).
-   * Upcoming: latest available poll.
-   */
-  function opponentRankBadge(opponentId, gameWeek, played) {
-    if (!opponentId || !DATA.teams[opponentId] || !DATA.teams[opponentId].isFbs) {
-      // Non-FBS: no badge
-      const t = DATA.teams[opponentId];
-      if (!t || !t.isFbs) return null;
-    }
-    let rank = null;
-    if (played) {
-      const prior = resultsBeforeWeek(gameWeek);
-      if (prior.length) {
-        rank = pollRankMap(prior, gameWeek)[opponentId] || null;
-      } else {
-        const ap = DATA.teams[opponentId] && DATA.teams[opponentId].apRank;
-        rank = ap || null;
-      }
-    } else {
-      rank = latestPollRanks()[opponentId] || null;
-      // Early season with no results: fall back to AP
-      if (rank == null && resultsList().length === 0) {
-        rank = (DATA.teams[opponentId] && DATA.teams[opponentId].apRank) || null;
+  /** Team schedules derived from the active game list (keeps overrides honest). */
+  function activeSchedules() {
+    const key = activeKey();
+    if (activeCache.key === key && activeCache.schedules) return activeCache.schedules;
+    const games = activeGames();
+    const out = {};
+    for (const id of DATA.fbsTeamIds) out[id] = [];
+    for (const g of games) {
+      const sides = [
+        { tid: String(g.homeId), opp: String(g.awayId), ha: g.neutralSite ? "neutral" : "home" },
+        { tid: String(g.awayId), opp: String(g.homeId), ha: g.neutralSite ? "neutral" : "away" },
+      ];
+      for (const s of sides) {
+        if (!out[s.tid]) continue;
+        const opp = DATA.teams[s.opp] || {};
+        out[s.tid].push({
+          eventId: g.eventId,
+          date: g.date,
+          week: g.week,
+          homeAway: s.ha,
+          neutralSite: !!g.neutralSite,
+          opponentId: s.opp,
+          opponentName: opp.name || "Opponent",
+          opponentAbbr: opp.abbreviation || "OPP",
+          homeId: g.homeId,
+          awayId: g.awayId,
+          name: g.name,
+          shortName: g.shortName,
+          isConf: isConfMatchup(g.homeId, g.awayId),
+        });
       }
     }
-    return rank && rank <= 25 ? rank : null;
-  }
-
-  function formatOppLabel(prefix, opp, rank) {
-    const name = escapeHtml(opp.shortName || opp.name || "Opponent");
-    if (rank) return `${prefix} <span class="rank-badge">#${rank}</span> ${name}`;
-    return `${prefix} ${name}`;
-  }
-
-  async function loadRoster(teamId) {
-    if (!teamId) return null;
-    if (rosterCache[teamId]) return rosterCache[teamId];
-    if (DATA.rosterTeams && !DATA.rosterTeams.includes(teamId)) return null;
-    try {
-      const res = await fetch("data/rosters/" + teamId + ".json");
-      if (!res.ok) return null;
-      const json = await res.json();
-      rosterCache[teamId] = json;
-      return json;
-    } catch (_) {
-      return null;
+    for (const id of Object.keys(out)) {
+      out[id].sort((a, b) => a.week - b.week || String(a.date || "").localeCompare(String(b.date || "")));
     }
+    if (activeCache.key === key) activeCache.schedules = out;
+    return out;
   }
 
-  async function loadRosters(ids) {
-    const uniq = Array.from(new Set(ids.filter(Boolean)));
-    await Promise.all(uniq.map((id) => loadRoster(id)));
+  function isConfMatchup(a, b) {
+    const x = team(a);
+    const y = team(b);
+    if (!x || !y) return false;
+    if (x.conferenceId === "18" || y.conferenceId === "18") return false;
+    return String(x.conferenceId) === String(y.conferenceId);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Rosters + shop boost                                                */
+  /* ------------------------------------------------------------------ */
+  function loadRoster(id) {
+    const key = String(id);
+    if (DATA && DATA.fbsTeamIds && DATA.fbsTeamIds.indexOf(key) < 0) {
+      // FCS opponents have no roster file; the sim falls back to generated names.
+      rosterData.set(key, null);
+      return Promise.resolve(null);
+    }
+    if (rosterData.has(key)) return Promise.resolve(rosterData.get(key));
+    if (rosterPromises.has(key)) return rosterPromises.get(key);
+    const p = fetch("data/rosters/" + key + ".json")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => { rosterData.set(key, json); return json; })
+      .catch(() => null);
+    rosterPromises.set(key, p);
+    return p;
+  }
+
+  async function loadRosters(ids, onProgress) {
+    const unique = Array.from(new Set(ids.map(String))).filter((id) => !rosterData.has(id));
+    if (!unique.length) return;
+    let done = 0;
+    const CONC = 8;
+    let cursor = 0;
+    async function worker() {
+      while (cursor < unique.length) {
+        const id = unique[cursor++];
+        await loadRoster(id);
+        done++;
+        if (onProgress) onProgress(done, unique.length);
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CONC, unique.length) }, worker));
   }
 
   function ownedCatalogPlayers() {
     if (!ALLTIME || !ALLTIME.players) return [];
-    const set = new Set(state.ownedPlayerIds || []);
-    return ALLTIME.players.filter((p) => set.has(p.id));
+    const set = new Set((state.ownedPlayerIds || []).map(String));
+    return ALLTIME.players.filter((p) => set.has(String(p.id)));
   }
 
-  /** Effective roster for display/sim — user's team merges purchased all-time players. */
   async function effectiveRoster(teamId) {
     const base = await loadRoster(teamId);
     if (!base) return null;
     if (String(teamId) !== String(state.teamId)) return base;
     const owned = ownedCatalogPlayers();
-    if (!owned.length) return base;
+    if (!owned.length) return CFBRosterEngine.sortDepth(CFBRosterEngine.cloneRoster(base));
     return CFBRosterEngine.applyOwnedPlayers(base, owned, { source: "alltime" });
   }
 
-  /** Team ratings with soft shop boost for the user's school only. */
-  function effectiveTeam(teamId) {
+  async function computeBoost() {
+    if (!state.teamId) return null;
+    const key = String(state.teamId) + "|" + (state.ownedPlayerIds || []).slice().sort().join(",");
+    if (boostCache.key === key) return boostCache.boost;
+    const base = await loadRoster(state.teamId);
+    if (!base) return null;
+    const owned = ownedCatalogPlayers();
+    const upgraded = owned.length ? CFBRosterEngine.applyOwnedPlayers(base, owned) : base;
+    const boost = CFBRosterEngine.boostFromRosterDelta(base, upgraded);
+    boostCache = { key, boost };
+    return boost;
+  }
+
+  /** Team ratings with the shop boost applied for the user's program. */
+  async function effectiveTeam(teamId) {
     const t = team(teamId);
     if (!t) return null;
     if (String(teamId) !== String(state.teamId)) return t;
-    const boost = CFBRosterEngine.ratingBoostFromOwned(ownedCatalogPlayers());
-    if (!boost.offense && !boost.defense) return t;
+    const boost = await computeBoost();
+    if (!boost || (!boost.offense && !boost.defense)) return t;
     return CFBRosterEngine.applyBoostToTeam(t, boost);
   }
 
-  function updateCoinUI() {
-    const chip = $("#coinChip");
-    const bal = $("#coinBalance");
-    const shopBal = $("#shopCoinBalance");
-    if (bal) bal.textContent = String(state.coins || 0);
-    if (shopBal) shopBal.textContent = String(state.coins || 0);
-    // Always show balance (including starting coins on the team picker).
-    if (chip) chip.hidden = false;
+  function stubTeam(id, label) {
+    return {
+      id, name: label, shortName: label, abbreviation: "UNK",
+      offense: 52, defense: 52, overall: 52,
+      logo: logoFor(id),
+    };
   }
 
-  /** True before any games have been simmed this season (picker or week-1 blank slate). */
-  function isPreseasonShopWindow() {
-    if (state.phase === "complete") return false;
-    const results = state.results && typeof state.results === "object" ? state.results : {};
-    return Object.keys(results).length === 0 && (state.phase === "regular" || !state.teamId);
+  /* ------------------------------------------------------------------ */
+  /* Poll helpers                                                        */
+  /* ------------------------------------------------------------------ */
+  let pollCache = { key: null, ranked: null };
+  function rankedPoll(weekOverride) {
+    const week = weekOverride != null ? weekOverride : state.currentWeek;
+    const key = [week, Object.keys(state.results || {}).length, state.seasonYear, activeKey()].join("|");
+    if (pollCache.key === key) return pollCache.ranked;
+    const ranked = CFBSim.computeTop25(
+      DATA.fbsTeamIds, DATA.teams, resultsList(), activeSchedules(), week
+    );
+    pollCache = { key, ranked };
+    return ranked;
+  }
+  function rankMap(weekOverride) {
+    const map = {};
+    for (const row of rankedPoll(weekOverride)) {
+      if (row.rank <= 25) map[row.id] = row.rank;
+    }
+    return map;
+  }
+  function userRank() {
+    const row = rankedPoll().find((r) => String(r.id) === String(state.teamId));
+    return row && row.rank <= 25 ? row.rank : null;
+  }
+  function invalidatePolls() { pollCache = { key: null, ranked: null }; }
+
+  /* ------------------------------------------------------------------ */
+  /* Records                                                             */
+  /* ------------------------------------------------------------------ */
+  function userRecord() {
+    if (!state.teamId) return { w: 0, l: 0 };
+    const r = CFBSim.teamRecord(resultsList(), state.teamId);
+    return { w: r.w, l: r.l };
+  }
+  function userConfRecord() {
+    if (!state.teamId) return { w: 0, l: 0 };
+    return CFBSim.conferenceRecord(resultsList(), state.teamId, DATA.teams);
+  }
+  function userRegularRecord() {
+    const r = CFBSim.teamRecord(resultsList(), state.teamId, { regularOnly: true });
+    return { w: r.w, l: r.l };
+  }
+  function userGamesPlayed() {
+    return resultsList().filter((g) => isUserGame(g)).length;
+  }
+  function userSchedule() {
+    return (activeSchedules()[state.teamId] || []).slice();
+  }
+  function nextUserGame() {
+    return userSchedule().find((g) => !state.results[g.eventId]) || null;
+  }
+  function lastUserResult() {
+    const mine = resultsList().filter((g) => isUserGame(g));
+    if (!mine.length) return null;
+    return mine[mine.length - 1];
+  }
+  function postseasonGames() {
+    return (state.postseason && state.postseason.games) || [];
+  }
+  function userPostseasonGames() {
+    return postseasonGames().filter((g) => isUserGame(g) && state.results[g.eventId]);
   }
 
-  function canPurchaseInShop() {
-    return state.phase === "complete" || isPreseasonShopWindow();
+  /* ------------------------------------------------------------------ */
+  /* Simulation driver                                                   */
+  /* ------------------------------------------------------------------ */
+  async function simGame(g) {
+    const home = (await effectiveTeam(g.homeId)) || stubTeam(g.homeId, "Home");
+    const away = (await effectiveTeam(g.awayId)) || stubTeam(g.awayId, "Away");
+    const homeRoster = String(g.homeId) === String(state.teamId)
+      ? await effectiveRoster(g.homeId)
+      : rosterData.get(String(g.homeId)) || null;
+    const awayRoster = String(g.awayId) === String(state.teamId)
+      ? await effectiveRoster(g.awayId)
+      : rosterData.get(String(g.awayId)) || null;
+    return CFBSim.simulateGame(home, away, {
+      eventId: g.eventId,
+      week: g.week != null ? g.week : "PS",
+      neutralSite: !!g.neutralSite,
+      seasonSeed: state.seasonSeed,
+      homeRoster,
+      awayRoster,
+      label: g.label || null,
+      bowl: g.bowl || null,
+      round: g.round || null,
+    });
   }
 
-  /** Wins vs opponents ranked in the Top 25 entering that game (AP seed preseason). */
-  function countTop25Wins(teamId) {
-    let n = 0;
-    const histCache = {};
-    function ranksEnteringWeek(week) {
-      if (histCache[week]) return histCache[week];
-      const prior = resultsBeforeWeek(week);
-      if (!prior.length) {
-        const map = {};
-        for (const id of DATA.fbsTeamIds) {
-          const ap = DATA.teams[id].apRank;
-          if (ap && ap <= 25) map[id] = ap;
-        }
-        histCache[week] = map;
-        return map;
+  async function simGames(games, label) {
+    let count = 0;
+    let userBox = null;
+    for (const g of games) {
+      if (state.results[g.eventId]) continue;
+      if (!g.homeId || !g.awayId) continue;
+      const box = await simGame(g);
+      state.results[g.eventId] = box;
+      count++;
+      if (isUserGame(g)) userBox = box;
+      if (count % 10 === 0) {
+        busyDetail(label + " · " + count + "/" + games.length + " games");
+        await nextFrame();
       }
-      histCache[week] = pollRankMap(prior, week);
-      return histCache[week];
+    }
+    return { count, userBox };
+  }
+
+  async function simRegularWeek(week) {
+    const games = activeGames().filter((g) => g.week === week && !state.results[g.eventId]);
+    const ids = [];
+    for (const g of games) { ids.push(g.homeId, g.awayId); }
+    await loadRosters(ids, (done, total) => busyDetail("Loading rosters " + done + "/" + total));
+    const out = await simGames(games, "Week " + week);
+    state.currentWeek = week + 1;
+    while (state.currentWeek <= maxWeek() && !activeGames().some((g) => g.week === state.currentWeek)) {
+      state.currentWeek++;
+    }
+    invalidatePolls();
+    save();
+    return out;
+  }
+
+  function beginPostseason() {
+    const ccGames = CFBSim.buildConferenceChampionships(
+      DATA.fbsTeamIds, DATA.teams, resultsList(), DATA.conferences
+    );
+    state.postseason = { games: ccGames.slice(), field: null, pkg: null };
+    state.phase = "conf-champ";
+    save();
+    return ccGames.length;
+  }
+
+  function conferenceChamps() {
+    const champs = {};
+    for (const conf of DATA.conferences) {
+      if (conf.id === "18") continue;
+      const standings = CFBSim.conferenceStandings(conf.id, DATA.fbsTeamIds, DATA.teams, resultsList());
+      if (standings.length) champs[conf.id] = standings[0].team.id;
     }
     for (const g of resultsList()) {
-      if (g.homeId !== teamId && g.awayId !== teamId) continue;
-      const mine = g.homeId === teamId ? g.homeScore : g.awayScore;
-      const theirs = g.homeId === teamId ? g.awayScore : g.homeScore;
-      if (mine <= theirs) continue;
-      const oppId = g.homeId === teamId ? g.awayId : g.homeId;
-      let rank = null;
-      if (g.round || g.bowl) {
-        // Postseason: use latest poll at end of regular season
-        rank = pollRankMap(
-          resultsList().filter((x) => !x.round && !x.bowl),
-          maxWeek() + 1
-        )[oppId] || null;
-      } else {
-        const w = Number(g.week) || 1;
-        rank = ranksEnteringWeek(w)[oppId] || null;
+      if (g.round !== "conf-champ") continue;
+      champs[String(g.eventId).replace("cc-", "")] = CFBSim.winnerId(g);
+    }
+    return champs;
+  }
+
+  function afterConfChamps() {
+    const ranked = CFBSim.computeTop25(
+      DATA.fbsTeamIds, DATA.teams, resultsList(), activeSchedules(), maxWeek() + 1
+    );
+    const champs = conferenceChamps();
+    const pkg = CFBSim.buildPostseason(ranked, DATA.teams, champs, DATA.postseasonMeta, resultsList());
+    state.postseason.pkg = pkg;
+    state.postseason.field = pkg.field;
+    state.postseason.conferenceChamps = champs;
+    state.postseason.games = (state.postseason.games || []).concat(pkg.firstRound, pkg.bowls);
+    state.phase = "cfp-first";
+    invalidatePolls();
+    save();
+  }
+
+  function afterFirstRound() {
+    const pkg = state.postseason.pkg;
+    const seedMap = {};
+    pkg.field.forEach((f) => { seedMap[f.seed] = f.teamId; });
+    const quarters = CFBSim.buildQuarterfinals(pkg, state.results, seedMap);
+    state.postseason.games = postseasonGames().filter((g) => g.round !== "cfp-quarters").concat(quarters);
+    const bowlsPending = postseasonGames().some((g) => g.round === "bowl" && !state.results[g.eventId]);
+    state.phase = bowlsPending ? "bowls" : "cfp-quarters";
+    save();
+  }
+
+  function afterQuarters() {
+    const pkg = state.postseason.pkg;
+    const qf = {};
+    for (const g of postseasonGames()) {
+      if (g.round === "cfp-quarters" && state.results[g.eventId]) qf[g.eventId] = state.results[g.eventId];
+    }
+    const semis = CFBSim.buildSemifinals(qf, pkg);
+    state.postseason.games = postseasonGames().filter((g) => g.round !== "cfp-semis").concat(semis);
+    state.phase = "cfp-semis";
+    save();
+  }
+
+  function afterSemis() {
+    const pkg = state.postseason.pkg;
+    const sf = {};
+    for (const g of postseasonGames()) {
+      if (g.round === "cfp-semis" && state.results[g.eventId]) sf[g.eventId] = state.results[g.eventId];
+    }
+    const champ = CFBSim.buildChampionship(sf, pkg);
+    state.postseason.games = postseasonGames().filter((g) => g.round !== "cfp-championship").concat([champ]);
+    state.phase = "cfp-championship";
+    save();
+  }
+
+  async function simPostseasonStep() {
+    const roundByPhase = {
+      "conf-champ": "conf-champ",
+      "cfp-first": "cfp-first",
+      "bowls": "bowl",
+      "cfp-quarters": "cfp-quarters",
+      "cfp-semis": "cfp-semis",
+      "cfp-championship": "cfp-championship",
+    };
+    const round = roundByPhase[state.phase];
+    if (!round) return null;
+    const games = postseasonGames().filter(
+      (g) => g.round === round && !state.results[g.eventId] && g.homeId && g.awayId
+    );
+    const ids = [];
+    for (const g of games) ids.push(g.homeId, g.awayId);
+    await loadRosters(ids, (done, total) => busyDetail("Loading rosters " + done + "/" + total));
+    const out = await simGames(games, ROUND_LABEL[round] || "Postseason");
+
+    if (state.phase === "conf-champ") afterConfChamps();
+    else if (state.phase === "cfp-first") afterFirstRound();
+    else if (state.phase === "bowls") { state.phase = "cfp-quarters"; save(); }
+    else if (state.phase === "cfp-quarters") afterQuarters();
+    else if (state.phase === "cfp-semis") afterSemis();
+    else if (state.phase === "cfp-championship") { state.phase = "complete"; save(); }
+
+    invalidatePolls();
+    return Object.assign({ round }, out);
+  }
+
+  async function runAction(fn, label) {
+    if (!state.teamId) return;
+    busy(label);
+    await nextFrame();
+    try {
+      const out = await fn();
+      return out;
+    } catch (err) {
+      console.error(err);
+      toast(err && err.message ? err.message : "Simulation error");
+      return null;
+    } finally {
+      busyOff();
+    }
+  }
+
+  function phaseTitle() {
+    switch (state.phase) {
+      case "regular": return state.currentWeek > maxWeek() ? "Regular season complete" : "Week " + state.currentWeek;
+      case "conf-champ": return "Conference championships";
+      case "cfp-first": return "CFP first round";
+      case "bowls": return "Bowl season";
+      case "cfp-quarters": return "CFP quarterfinals";
+      case "cfp-semis": return "CFP semifinals";
+      case "cfp-championship": return "National championship";
+      case "complete": return "Season complete";
+      default: return "Season";
+    }
+  }
+
+  function seasonFinished() {
+    if (state.phase === "complete") awardSeasonCoinsIfNeeded();
+  }
+
+  async function advancePrimary() {
+    if (!state.teamId) return;
+    if (state.phase === "complete") { startNextSeason(); return; }
+    const before = Object.keys(state.results).length;
+    let label = phaseTitle();
+    if (state.phase === "regular") {
+      if (state.currentWeek > maxWeek()) {
+        await runAction(async () => beginPostseason(), "Building postseason");
+        switchTab("postseason");
+        toast("Postseason set · conference championships");
+        return;
       }
-      if (rank && rank <= 25) n += 1;
+      label = "Simulating week " + state.currentWeek;
+      const out = await runAction(() => simRegularWeek(state.currentWeek), label);
+      invalidatePolls();
+      renderTopbar();
+      renderActive();
+      if (out && out.userBox) {
+        openBoxModal(out.userBox.eventId);
+      } else if (out) {
+        toast("Week complete · " + out.count + " games");
+      }
+      if (state.currentWeek > maxWeek()) toast("Regular season done — postseason is next");
+      return;
+    }
+    const out = await runAction(() => simPostseasonStep(), "Simulating " + (ROUND_LABEL[state.phase] || "postseason"));
+    invalidatePolls();
+    renderTopbar();
+    if (state.phase === "complete") {
+      seasonFinished();
+      switchTab("season");
+      toast("Season complete");
+    } else {
+      renderActive();
+      if (out && out.userBox) openBoxModal(out.userBox.eventId);
+      else toast((ROUND_LABEL[out ? out.round : ""] || "Round") + " complete");
+    }
+    void before;
+  }
+
+  async function simWeeks(n) {
+    if (!state.teamId) return;
+    await runAction(async () => {
+      let done = 0;
+      while (done < n && state.phase === "regular" && state.currentWeek <= maxWeek()) {
+        busyDetail("Week " + state.currentWeek + " · " + done + "/" + n);
+        await simRegularWeek(state.currentWeek);
+        done++;
+        await nextFrame();
+      }
+      if (state.phase === "regular" && state.currentWeek > maxWeek()) beginPostseason();
+    }, "Simulating " + n + " weeks");
+    invalidatePolls();
+    renderTopbar();
+    renderActive();
+    toast(n + " weeks simmed");
+  }
+
+  async function simToEndOfSeason() {
+    if (!state.teamId || state.phase === "complete") return;
+    await runAction(async () => {
+      let guard = 0;
+      while (state.phase !== "complete" && guard++ < 40) {
+        if (state.phase === "regular") {
+          if (state.currentWeek > maxWeek()) { beginPostseason(); continue; }
+          busyDetail("Week " + state.currentWeek + " of " + maxWeek());
+          await simRegularWeek(state.currentWeek);
+        } else {
+          busyDetail((ROUND_LABEL[state.phase] || "Postseason") + "…");
+          await simPostseasonStep();
+        }
+        await nextFrame();
+      }
+    }, "Simulating to the end of the season");
+    invalidatePolls();
+    if (state.phase === "complete") seasonFinished();
+    renderTopbar();
+    switchTab("season");
+    toast(state.phase === "complete" ? "Season complete" : "Stopped early — check the bracket");
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Coin payout                                                         */
+  /* ------------------------------------------------------------------ */
+  function countTop25Wins(teamId) {
+    let n = 0;
+    const pollRows = CFBSim.computeTop25(DATA.fbsTeamIds, DATA.teams, resultsList(), activeSchedules(), state.currentWeek);
+    const finalMap = {};
+    for (const row of pollRows) if (row.rank <= 25) finalMap[row.id] = row.rank;
+    for (const g of resultsList()) {
+      if (!isUserGame(g)) continue;
+      const mine = String(g.homeId) === String(teamId) ? g.homeScore : g.awayScore;
+      const theirs = String(g.homeId) === String(teamId) ? g.awayScore : g.homeScore;
+      if (mine <= theirs) continue;
+      const oppId = String(g.homeId) === String(teamId) ? String(g.awayId) : String(g.homeId);
+      if (finalMap[oppId] && finalMap[oppId] <= 25) n++;
     }
     return n;
+  }
+
+  function currentSeasonRecap() {
+    const ranked = CFBSim.computeTop25(
+      DATA.fbsTeamIds, DATA.teams, resultsList(), activeSchedules(), maxWeek() + 1
+    );
+    return CFBSim.seasonRecap(state.teamId, DATA.teams, resultsList(), ranked, state.postseason);
   }
 
   function awardSeasonCoinsIfNeeded() {
     if (state.phase !== "complete" || !state.teamId) return null;
     const year = String(state.seasonYear || 2026);
     if (!state.claimedGoals) state.claimedGoals = {};
-    if (Object.prototype.hasOwnProperty.call(state.claimedGoals, year)) {
-      // Already paid for this year — keep lastSeasonPayout if present
-      return state.lastSeasonPayout;
-    }
+    if (Object.prototype.hasOwnProperty.call(state.claimedGoals, year)) return state.lastSeasonPayout;
     const recap = currentSeasonRecap();
     const lines = CFBEconomy.evaluateSeasonGoals({
       teamId: state.teamId,
@@ -525,1933 +740,1019 @@
     return state.lastSeasonPayout;
   }
 
-  /* ---------- Picker ---------- */
-  function populateConfFilter() {
-    const sel = $("#confFilter");
-    const confs = DATA.conferences.slice().sort((a, b) => a.name.localeCompare(b.name));
-    for (const c of confs) {
-      const opt = document.createElement("option");
-      opt.value = c.id;
-      opt.textContent = c.name;
-      sel.appendChild(opt);
+  /* ------------------------------------------------------------------ */
+  /* View switching                                                      */
+  /* ------------------------------------------------------------------ */
+  function showView(name) {
+    currentView = name;
+    const map = {
+      mode: "#view-mode",
+      picker: "#view-picker",
+      season: "#view-season",
+      shop: "#view-shop",
+      leaderboard: "#view-leaderboard",
+    };
+    for (const key of Object.keys(map)) {
+      const el = $(map[key]);
+      if (el) el.hidden = key !== name;
     }
+    window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
   }
 
-  function renderPicker() {
-    const q = ($("#teamSearch").value || "").trim().toLowerCase();
-    const conf = $("#confFilter").value;
-    const grid = $("#teamGrid");
-    const list = fbsTeams().filter((t) => {
-      if (conf && t.conferenceId !== conf) return false;
-      if (!q) return true;
-      return (
-        t.name.toLowerCase().includes(q) ||
-        t.abbreviation.toLowerCase().includes(q) ||
-        (t.location || "").toLowerCase().includes(q) ||
-        (t.nickname || "").toLowerCase().includes(q)
-      );
-    });
-    if (!list.length) {
-      grid.innerHTML = '<div class="empty">No teams match.</div>';
-      return;
+  function showLanding() {
+    showView("mode");
+    const btn = $("#btnModeCFB");
+    if (btn) btn.textContent = state.teamId ? "Continue dynasty" : "Start a dynasty";
+    const saved = $("#landingSaved");
+    if (saved) {
+      if (state.teamId) {
+        const rec = userRecord();
+        saved.hidden = false;
+        saved.innerHTML =
+          '<div class="landing-card" style="cursor:default">' +
+          '<span class="landing-kicker">Saved dynasty</span>' +
+          '<strong>' + esc(teamName(state.teamId)) + " · " + esc(String(state.seasonYear)) + "</strong>" +
+          '<span>' + esc(recStr(rec.w, rec.l)) + " · " + esc(phaseTitle()) + " · " + (state.coins || 0) + " coins</span>" +
+          "</div>";
+      } else {
+        saved.hidden = true;
+      }
     }
-    grid.innerHTML = list
-      .map(
-        (t) => `
-      <button type="button" class="team-card" data-id="${t.id}">
-        <img src="${t.logo}" alt="" loading="lazy" width="48" height="48" onerror="this.style.visibility='hidden'" />
-        <div class="name">${escapeHtml(t.shortName || t.name)}</div>
-        <div class="meta">${escapeHtml(t.conference)}</div>
-        ${t.apRank ? `<span class="rank-pill">AP #${t.apRank}</span>` : ""}
-      </button>`
-      )
-      .join("");
-  }
-
-  function escapeHtml(s) {
-    return String(s || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  /* ---------- Season UI ---------- */
-  function showMode() {
-    if ($("#view-mode")) $("#view-mode").hidden = false;
-    $("#view-picker").hidden = true;
-    $("#view-season").hidden = true;
-    if ($("#view-shop")) $("#view-shop").hidden = true;
-    if ($("#view-leaderboard")) $("#view-leaderboard").hidden = true;
-    $("#topbarSeasonActions").hidden = true;
-  }
-
-  function showSeason() {
-    if ($("#view-mode")) $("#view-mode").hidden = true;
-    $("#view-picker").hidden = true;
-    $("#view-season").hidden = false;
-    if ($("#view-shop")) $("#view-shop").hidden = true;
-    if ($("#view-leaderboard")) $("#view-leaderboard").hidden = true;
-    $("#topbarSeasonActions").hidden = false;
-    renderSeason();
   }
 
   function showPicker() {
-    if ($("#view-mode")) $("#view-mode").hidden = true;
-    $("#view-picker").hidden = false;
-    $("#view-season").hidden = true;
-    if ($("#view-shop")) $("#view-shop").hidden = true;
-    if ($("#view-leaderboard")) $("#view-leaderboard").hidden = true;
-    $("#topbarSeasonActions").hidden = true;
+    showView("picker");
+    renderPicker();
   }
 
-  function phaseLabel() {
-    const map = {
-      regular: null,
-      "conf-champ": "Conference Championships",
-      "cfp-first": "CFP First Round",
-      bowls: "Bowl Games",
-      "cfp-quarters": "CFP Quarterfinals",
-      "cfp-semis": "CFP Semifinals",
-      "cfp-championship": "CFP Championship",
-      complete: "Season complete",
-    };
-    return map[state.phase] || state.phase;
+  function showSeason() {
+    showView("season");
+    renderTopbar();
+    switchTab(activeTab);
+  }
+
+  function switchTab(name, scroll) {
+    activeTab = name;
+    if (scroll) window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
+    $$("#tabbar .tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+    const panels = { season: "#panel-season", team: "#panel-team", league: "#panel-league", stats: "#panel-stats", postseason: "#panel-postseason" };
+    for (const key of Object.keys(panels)) {
+      const el = $(panels[key]);
+      if (el) el.hidden = key !== name;
+    }
+    const banner = $("#recapBanner");
+    if (banner) banner.hidden = name !== "season" || state.phase !== "complete";
+    renderActive();
+  }
+
+  function renderActive() {
+    if (currentView !== "season") return;
+    renderTopbar();
+    if (activeTab === "season") renderSeason();
+    else if (activeTab === "team") renderTeam();
+    else if (activeTab === "league") renderLeague();
+    else if (activeTab === "stats") renderStats();
+    else if (activeTab === "postseason") renderPostseason();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Topbar                                                              */
+  /* ------------------------------------------------------------------ */
+  function renderTopbar() {
+    if (!state.teamId || !DATA) return;
+    const t = team(state.teamId) || {};
+    const rec = userRecord();
+    const rank = userRank();
+    $("#topbarLogo").innerHTML = '<img src="' + esc(t.logo || logoFor(state.teamId)) + '" alt="" />';
+    $("#topbarName").textContent = t.shortName || t.name || "Team";
+    $("#topbarSub").textContent = state.seasonYear + " · " + recStr(rec.w, rec.l) + (rank ? " · #" + rank : "");
+    $("#coinBalance").textContent = String(state.coins || 0);
+    document.documentElement.style.setProperty("--team", t.color || "#4f8cff");
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Season panel                                                        */
+  /* ------------------------------------------------------------------ */
+  function heroHtml() {
+    const t = team(state.teamId) || {};
+    const rec = userRecord();
+    const conf = userConfRecord();
+    const rank = userRank();
+    const next = nextUserGame();
+    const rankMapNow = rankMap();
+    let nextInner = "";
+    if (state.phase === "complete") {
+      const recap = state.lastSeasonPayout;
+      nextInner =
+        '<div class="next-card"><div><div class="next-label">Season complete</div>' +
+        '<div class="next-main"><span class="next-opp">' + esc(recStr(rec.w, rec.l)) + " final" +
+        (rank ? " · #" + rank : "") + "</span></div>" +
+        '<div class="next-meta">' + esc((recap && recap.total ? recap.total + " coins earned" : "Review the recap below")) + "</div></div>" +
+        '<div class="next-side"><strong>' + esc(String(state.seasonYear)) + "</strong>season</div></div>";
+    } else if (next) {
+      const oppRank = rankMapNow[next.opponentId];
+      const ha = next.homeAway === "neutral" ? "Neutral" : next.homeAway === "home" ? "Home" : "Away";
+      nextInner =
+        '<div class="next-card"><div><div class="next-label">Next game · Week ' + next.week + "</div>" +
+        '<div class="next-main"><img src="' + esc(logoFor(next.opponentId)) + '" alt="" />' +
+        '<div><div class="next-opp">' + (oppRank ? '<span class="rank-badge">' + oppRank + "</span> " : "") +
+        esc(teamName(next.opponentId)) + "</div>" +
+        '<div class="next-meta">' + esc(ha) + (next.isConf ? " · Conference" : "") +
+        (next.neutralSite ? " · Neutral site" : "") + " · " + esc(fmtDate(next.date)) + "</div></div></div></div>" +
+        '<div class="next-side"><strong>' + esc(recStr(rec.w, rec.l)) + "</strong>" + esc(conf.w + "–" + conf.l) + " conf</div></div>";
+    } else {
+      nextInner =
+        '<div class="next-card"><div><div class="next-label">Postseason</div>' +
+        '<div class="next-main"><span class="next-opp">' + esc(phaseTitle()) + "</span></div>" +
+        '<div class="next-meta">Regular season finished ' + esc(recStr(rec.w, rec.l)) + "</div></div>" +
+        '<div class="next-side"><strong>' + esc(recStr(rec.w, rec.l)) + "</strong>final</div></div>";
+    }
+    return (
+      '<div class="hero"><div class="hero-top"><div class="hero-id">' +
+      '<img class="hero-logo" src="' + esc(t.logo || logoFor(state.teamId)) + '" alt="" />' +
+      '<div><div class="hero-name">' + esc(t.shortName || t.name || "Team") + "</div>" +
+      '<div class="hero-sub">' + esc(t.conference || "") + " · " + esc(recStr(rec.w, rec.l)) +
+      " (" + esc(conf.w + "–" + conf.l) + ") · " + esc(phaseTitle()) + "</div></div></div>" +
+      (rank ? '<div class="hero-rank">#' + rank + "</div>" : "") +
+      "</div>" + nextInner + "</div>"
+    );
+  }
+
+  function actionsHtml() {
+    const out = [];
+    if (state.phase === "complete") {
+      out.push('<button type="button" class="btn btn-primary" data-act="next-season">Start ' + (state.seasonYear + 1) + " season</button>");
+      out.push('<button type="button" class="btn btn-gold" data-act="open-shop">Shop players · ' + (state.coins || 0) + " coins</button>");
+      out.push('<button type="button" class="btn" data-act="open-board">All-Time Board</button>');
+      return out.join("");
+    }
+    if (state.phase === "regular" && state.currentWeek > maxWeek()) {
+      out.push('<button type="button" class="btn btn-primary" data-act="advance">Start postseason</button>');
+    } else if (state.phase === "regular") {
+      const week = state.currentWeek;
+      const hasGame = userSchedule().some((g) => g.week === week && !state.results[g.eventId]);
+      out.push('<button type="button" class="btn btn-primary" data-act="advance">' +
+        (hasGame ? "Sim Week " + week : "Sim Week " + week + " (bye)") + "</button>");
+    } else {
+      out.push('<button type="button" class="btn btn-primary" data-act="advance">Sim ' +
+        esc((ROUND_LABEL[state.phase] || "round").toLowerCase()) + "</button>");
+    }
+    if (state.phase === "regular") {
+      out.push('<button type="button" class="btn" data-act="sim-4">Sim 4 weeks</button>');
+    }
+    out.push('<button type="button" class="btn" data-act="sim-end">Sim rest of season</button>');
+    return out.join("");
+  }
+
+  function lastResultHtml() {
+    const box = lastUserResult();
+    if (!box) return "";
+    const mine = String(box.homeId) === String(state.teamId) ? box.homeScore : box.awayScore;
+    const theirs = String(box.homeId) === String(state.teamId) ? box.awayScore : box.homeScore;
+    const oppId = String(box.homeId) === String(state.teamId) ? box.awayId : box.homeId;
+    const won = mine > theirs;
+    const label = box.bowl || box.label || ("Week " + box.week);
+    return (
+      '<div class="card" data-act="box" data-event="' + esc(box.eventId) + '" style="cursor:pointer">' +
+      '<div class="card-head"><span class="card-title">Last game</span>' +
+      '<span class="card-sub">' + esc(label) + " · box score</span></div>" +
+      '<div class="row-between"><div class="row"><img src="' + esc(logoFor(oppId)) + '" alt="" style="width:30px;height:30px;object-fit:contain" />' +
+      "<div><div style=\"font-weight:600\">" + (won ? "W" : "L") + " vs " + esc(teamName(oppId)) + "</div>" +
+      '<div class="small muted">' + esc(mine + "–" + theirs) + (box.ot ? " (OT)" : "") + "</div></div></div>" +
+      '<span class="result-chip ' + (won ? "win" : "loss") + '">' + (won ? "WIN" : "LOSS") + "</span></div></div>"
+    );
+  }
+
+  function scheduleRowHtml(g, opts) {
+    const res = state.results[g.eventId];
+    const ranks = opts.ranks || {};
+    const oppRank = ranks[g.opponentId];
+    const ha = g.neutralSite ? "vs" : g.homeAway === "home" ? "vs" : "at";
+    const isNext = !res && opts.nextId === g.eventId;
+    const tags = [];
+    if (g.isConf) tags.push("Conf");
+    if (g.neutralSite) tags.push("Neutral");
+    let resultHtml = '<span class="result-chip pending">—</span>';
+    if (res) {
+      const mine = String(res.homeId) === String(state.teamId) ? res.homeScore : res.awayScore;
+      const theirs = String(res.homeId) === String(state.teamId) ? res.awayScore : res.homeScore;
+      const won = mine > theirs;
+      resultHtml = '<span class="result-chip ' + (won ? "win" : "loss") + '">' + (won ? "W " : "L ") + mine + "–" + theirs + "</span>";
+    }
+    return (
+      '<button type="button" class="sched-row' + (isNext ? " sched-row--next" : "") + (g.round ? " sched-row--ps" : "") + '"' +
+      ' data-act="' + (res ? "box" : "noop") + '" data-event="' + esc(g.eventId) + '">' +
+      '<span class="sched-week">' + esc(g.round ? (g.bowl ? "Bowl" : "PS") : "Wk " + g.week) + "</span>" +
+      '<span class="sched-main"><span class="sched-line">' +
+      '<img src="' + esc(logoFor(g.opponentId)) + '" alt="" />' +
+      (oppRank ? '<span class="rank-badge">' + oppRank + "</span>" : "") +
+      '<span class="sched-opp">' + esc(ha) + " " + esc(teamName(g.opponentId)) + "</span></span>" +
+      '<span class="sched-meta">' + esc(g.round ? (g.label || "") : fmtDate(g.date)) +
+      tags.map((x) => '<span class="tag">' + x + "</span>").join("") + "</span></span>" +
+      '<span class="sched-result">' + resultHtml + "</span></button>"
+    );
+  }
+
+  function scheduleSectionHtml() {
+    const ranks = rankMap();
+    const sched = userSchedule();
+    const next = nextUserGame();
+    const rows = sched.map((g) => scheduleRowHtml(g, { ranks, nextId: next && next.eventId }));
+    const ps = postseasonGames()
+      .filter((g) => isUserGame(g))
+      .map((g) => ({
+        eventId: g.eventId, week: g.week, round: g.round, label: g.label, bowl: g.bowl,
+        opponentId: String(g.homeId) === String(state.teamId) ? g.awayId : g.homeId,
+        homeAway: String(g.homeId) === String(state.teamId) ? "home" : "away",
+        neutralSite: !!g.neutralSite, date: null, isConf: false,
+      }))
+      .map((g) => scheduleRowHtml(g, { ranks, nextId: null }));
+    return (
+      '<div class="section-head"><h2>Schedule</h2><span class="card-sub">' +
+      sched.length + " games</span></div>" +
+      '<div class="sched">' + (rows.join("") || '<div class="empty">No games scheduled.</div>') +
+      ps.join("") + "</div>" + (state.phase === "regular" ? nonConfEditorHtml() : "")
+    );
+  }
+
+  function nonConfEditorHtml() {
+    const sched = userSchedule();
+    const nonConf = sched.filter((g) => !g.isConf);
+    if (!nonConf.length) return "";
+    const allGames = activeGames();
+    const rows = nonConf.map((g) => {
+      const busyIds = new Set();
+      for (const x of allGames) {
+        if (x.week !== g.week || x.eventId === g.eventId) continue;
+        busyIds.add(String(x.homeId));
+        busyIds.add(String(x.awayId));
+      }
+      const options = [];
+      const fbs = [];
+      const fcs = [];
+      for (const id of Object.keys(DATA.teams)) {
+        if (id === String(state.teamId) || busyIds.has(id)) continue;
+        const t = DATA.teams[id];
+        (t.isFbs ? fbs : fcs).push(t);
+      }
+      const sortFn = (a, b) => String(a.name).localeCompare(String(b.name));
+      fbs.sort(sortFn); fcs.sort(sortFn);
+      options.push('<optgroup label="FBS">');
+      for (const t of fbs) options.push('<option value="' + esc(t.id) + '"' + (String(t.id) === String(g.opponentId) ? " selected" : "") + ">" + esc(t.name) + "</option>");
+      options.push("</optgroup>");
+      if (fcs.length) {
+        options.push('<optgroup label="FCS">');
+        for (const t of fcs) options.push('<option value="' + esc(t.id) + '"' + (String(t.id) === String(g.opponentId) ? " selected" : "") + ">" + esc(t.name) + "</option>");
+        options.push("</optgroup>");
+      }
+      return (
+        '<div class="editor-row"><span>Wk ' + g.week + "</span>" +
+        '<select data-nonconf="' + esc(g.eventId) + '">' + options.join("") + "</select>" +
+        '<span class="small muted">' + esc(g.homeAway === "home" ? "home" : "away") + "</span></div>"
+      );
+    });
+    return (
+      '<details class="editor"><summary>Non-conference schedule <span class="small muted">' +
+      nonConf.length + " games</span></summary>" +
+      '<div class="editor-body">' + rows.join("") +
+      '<p class="small muted">Swaps apply before the game is played. The replaced team gets a bye; only teams free that week are listed.</p>' +
+      "</div></details>"
+    );
+  }
+
+  function historyHtml() {
+    const hist = (state.history || []).slice().reverse();
+    if (!hist.length) return "";
+    return (
+      '<div class="section-head"><h2>Dynasty history</h2><span class="card-sub">' + hist.length + " seasons</span></div>" +
+      '<div class="history">' +
+      hist.map((h) =>
+        '<div class="history-row"><span class="yr">' + esc(h.year) + "</span>" +
+        '<span class="tm"><img src="' + esc(logoFor(h.teamId)) + '" alt="" />' + esc(h.teamName) + "</span>" +
+        '<span class="rec">' + esc(h.record) + "</span>" +
+        '<span class="res">' + esc(h.bowlResult || "") + (h.finalRank ? " · #" + h.finalRank : "") + "</span></div>"
+      ).join("") + "</div>"
+    );
+  }
+
+  function recapBannerHtml() {
+    if (state.phase !== "complete") return "";
+    const recap = currentSeasonRecap();
+    const payout = state.lastSeasonPayout;
+    const t = team(state.teamId) || {};
+    const lines = (payout && payout.lines) || [];
+    return (
+      '<div class="recap">' +
+      '<div class="recap-head"><img src="' + esc(t.logo || logoFor(state.teamId)) + '" alt="" />' +
+      "<div><div class=\"recap-title\">" + esc(String(state.seasonYear)) + " season complete</div>" +
+      '<div class="recap-sub">' + esc(recap.name) + " · " + esc(recStr(recap.record.w, recap.record.l)) +
+      (recap.finalRank ? " · Final #" + recap.finalRank : "") + "</div></div></div>" +
+      '<div class="recap-bowl">' + esc(recap.bowlResult || "No bowl") + "</div>" +
+      (lines.length
+        ? '<div class="payout">' + lines.map((l) =>
+            '<div class="payout-row"><span>' + esc(l.label) + (l.detail ? ' <span class="muted">(' + esc(l.detail) + ")</span>" : "") +
+            '</span><span class="amt">+' + l.amount + "</span></div>").join("") +
+          '<div class="payout-total"><span>Coins earned</span><span class="amt">+' + (payout.total || 0) + "</span></div></div>"
+        : "") +
+      '<div class="recap-actions">' +
+      '<button type="button" class="btn btn-primary" data-act="next-season">Start ' + (state.seasonYear + 1) + " season</button>" +
+      '<button type="button" class="btn btn-gold" data-act="open-shop">Spend ' + (state.coins || 0) + " coins</button>" +
+      '<button type="button" class="btn" data-act="submit-board">Submit to board</button>' +
+      '<button type="button" class="btn" data-act="tab" data-tab="postseason">Bracket</button>' +
+      "</div></div>"
+    );
   }
 
   function renderSeason() {
-    const t = team(state.teamId);
-    if (!t) return;
-    const rec = CFBSim.teamRecord(resultsList(), state.teamId);
-    const year = state.seasonYear || 2026;
-    const brandTitle = document.querySelector(".brand-title");
-    if (brandTitle) brandTitle.textContent = year + " Season Sim";
-    const liveRanks = latestPollRanks();
-    let liveRank = liveRanks[state.teamId] || null;
-    if (liveRank == null && resultsList().length === 0 && t.apRank) liveRank = t.apRank;
-    const rankBit = liveRank ? ` · <span class="live-rank">#${liveRank}</span>` : "";
-    const shopBit = (state.ownedPlayerIds||[]).length ? ` · ${state.ownedPlayerIds.length} shop` : "";
-    $("#myTeamChip").innerHTML = `
-      <img src="${t.logo}" alt="" width="52" height="52" onerror="this.style.visibility='hidden'" />
-      <div>
-        <h2>${escapeHtml(t.name)}</h2>
-        <div class="sub">${year} · ${escapeHtml(t.conference)} · OVR ${(effectiveTeam(state.teamId)||t).overall}${rankBit}${shopBit}</div>
-      </div>`;
+    if (!state.teamId) return;
+    seasonFinished();
+    const done = state.phase === "complete";
+    $("#heroCard").innerHTML = done ? "" : heroHtml();
+    $("#actionRow").innerHTML = done ? "" : actionsHtml();
+    $("#lastResult").innerHTML = lastResultHtml();
+    $("#scheduleSection").innerHTML = scheduleSectionHtml();
+    $("#historySection").innerHTML = historyHtml();
+    const banner = $("#recapBanner");
+    const html = recapBannerHtml();
+    banner.innerHTML = html;
+    banner.hidden = !html;
+    // Non-conference selects
+    $$("[data-nonconf]").forEach((sel) => {
+      sel.addEventListener("change", () => applyNonConfSwap(sel.dataset.nonconf, sel.value));
+    });
+  }
 
-    const btn = $("#btnSimWeek");
-    const btnChunk = $("#btnSimPostseason");
-    $("#recordLabel").textContent = rec.w + "–" + rec.l;
-
-    const btnSeasonShop = $("#btnSeasonShop");
-    const btnTopShop = $("#btnTopShop");
-    if (state.phase === "regular") {
-      const next = state.currentWeek;
-      const done = next > maxWeek();
-      if (done) {
-        // Transition will happen on next sim click
-        $("#weekLabel").textContent = "Regular season complete";
-        btn.disabled = false;
-        btn.textContent = "Start postseason";
-        btnChunk.hidden = true;
-      } else {
-        $("#weekLabel").textContent = "Ready for Week " + next;
-        btn.disabled = false;
-        btn.textContent = "Sim Week " + next;
-        btnChunk.hidden = true;
-      }
-    } else if (state.phase === "complete") {
-      $("#weekLabel").textContent = (state.seasonYear || 2026) + " season complete";
-      btn.disabled = false;
-      btn.textContent = "All-Time Shop";
-      btnChunk.hidden = true;
+  function applyNonConfSwap(eventId, opponentId) {
+    const g = activeGames().find((x) => String(x.eventId) === String(eventId));
+    if (!g) return;
+    if (state.results[eventId]) { toast("That game is already played"); return; }
+    const base = baseGames().find((x) => String(x.eventId) === String(eventId));
+    const originalOpp = base
+      ? (String(base.homeId) === String(state.teamId) ? base.awayId : base.homeId)
+      : null;
+    if (String(opponentId) === String(originalOpp)) {
+      delete state.nonConfOverrides[eventId];
     } else {
-      $("#weekLabel").textContent = phaseLabel();
-      btn.disabled = false;
-      btn.textContent = "Sim " + shortPhase(state.phase);
-      btnChunk.hidden = false;
-      btnChunk.textContent = "Sim rest of postseason";
+      state.nonConfOverrides[eventId] = { opponentId: String(opponentId) };
     }
-    // Always keep shop on the main season screen (not only via Change Team → picker).
-    const shopLabel = state.phase === "complete" || isPreseasonShopWindow()
-      ? "All-Time Shop"
-      : "Browse All-Time Shop";
-    if (btnSeasonShop) {
-      btnSeasonShop.hidden = false;
-      btnSeasonShop.textContent = shopLabel;
-    }
-    if (btnTopShop) {
-      btnTopShop.hidden = false;
-      btnTopShop.textContent = shopLabel;
-    }
-
-    renderSchedule();
-    renderBox();
-    renderStandings();
-    renderTop25();
-    renderSeasonStats();
-    renderDepth();
-    renderPostseason();
-    if (state.phase === "complete") awardSeasonCoinsIfNeeded();
-    updateCoinUI();
-    renderRecap();
-    renderHistory();
+    activeCache = { key: null, games: null, schedules: null };
+    invalidatePolls();
+    save();
+    renderSeason();
+    toast("Opponent set to " + teamName(opponentId));
   }
 
-  function shortPhase(p) {
-    return {
-      "conf-champ": "conf. championships",
-      "cfp-first": "CFP first round",
-      bowls: "bowl games",
-      "cfp-quarters": "quarterfinals",
-      "cfp-semis": "semifinals",
-      "cfp-championship": "championship",
-    }[p] || p;
+  /* ------------------------------------------------------------------ */
+  /* Team panel                                                          */
+  /* ------------------------------------------------------------------ */
+  async function renderTeam() {
+    if (!state.teamId) return;
+    const t = team(state.teamId) || {};
+    const boost = (await computeBoost()) || { offense: 0, defense: 0, overall: 0 };
+    const eff = (await effectiveTeam(state.teamId)) || t;
+    const rec = userRecord();
+    const conf = userConfRecord();
+    const owned = ownedCatalogPlayers();
+    const spent = owned.reduce((s, p) => s + CFBRosterEngine.costForOvr(p.ovr), 0);
+    const rank = userRank();
+
+    $("#teamHeader").innerHTML =
+      '<div class="team-hero"><img src="' + esc(t.logo || logoFor(state.teamId)) + '" alt="" />' +
+      "<div><div class=\"hero-name\">" + esc(t.name) + (rank ? ' <span class="rank-badge">#' + rank + "</span>" : "") + "</div>" +
+      '<div class="hero-sub">' + esc(t.conference) + " · " + esc(recStr(rec.w, rec.l)) + " (" + esc(conf.w + "–" + conf.l) + ")</div>" +
+      '<div class="rating-row">' +
+      '<div class="rating"><strong>' + Math.round(eff.overall) + "</strong><span>Overall</span></div>" +
+      '<div class="rating"><strong>' + Math.round(eff.offense) + "</strong><span>Offense" + (boost.offense > 0 ? ' <span class="boost">+' + boost.offense + "</span>" : "") + "</span></div>" +
+      '<div class="rating"><strong>' + Math.round(eff.defense) + "</strong><span>Defense" + (boost.defense > 0 ? ' <span class="boost">+' + boost.defense + "</span>" : "") + "</span></div>" +
+      "</div></div></div>";
+
+    const roster = await effectiveRoster(state.teamId);
+    const groups = [];
+    if (roster && roster.depth) {
+      for (const pos of POS_ORDER) {
+        const idxs = (roster.depth[pos] || []).slice(0, 5);
+        if (!idxs.length) continue;
+        const rows = idxs.map((idx, i) => {
+          const p = roster.players[idx];
+          if (!p) return "";
+          const ovr = p.ovr != null ? Number(p.ovr) : null;
+          const cls = ovr == null ? "" : ovr >= 90 ? " elite" : ovr >= 82 ? " great" : "";
+          return (
+            '<li class="depth-item' + (i === 0 ? " is-starter" : "") + '">' +
+            '<span class="depth-slot">' + (i === 0 ? "1st" : i + 1 + "") + "</span>" +
+            '<span class="jersey">#' + esc(p.j || "—") + "</span>" +
+            '<span class="pname">' + esc(p.n) + (p.src === "alltime" ? ' <span class="at-tag">AT</span>' : "") + "</span>" +
+            '<span class="depth-meta"><span class="ovr-pill' + cls + '">' + (ovr == null ? "—" : ovr) + "</span></span></li>"
+          );
+        }).join("");
+        groups.push(
+          '<div class="pos-group"><div class="pos-head"><span>' + esc(POS_LABEL[pos] || pos) + "</span>" +
+          "<span>" + (roster.depth[pos] || []).length + "</span></div>" +
+          '<ul class="depth-list">' + rows + "</ul></div>"
+        );
+      }
+    }
+    $("#depthSection").innerHTML =
+      '<div class="section-head"><h2>Depth chart</h2><span class="card-sub">Best OVR starts</span></div>' +
+      '<div class="pos-grid">' + (groups.join("") || '<div class="empty">Roster unavailable.</div>') + "</div>";
+
+    $("#purchasesSection").innerHTML =
+      '<div class="section-head"><h2>Shop players</h2><span class="card-sub">' + owned.length + " signed · " + spent + " coins spent</span></div>" +
+      '<div class="card">' +
+      (owned.length
+        ? '<div class="stack">' + owned
+            .slice()
+            .sort((a, b) => b.ovr - a.ovr)
+            .map((p) => {
+              const bucket = CFBRosterEngine.depthBucket(p.p);
+              const starter = roster ? CFBRosterEngine.starterAt(roster, bucket) : null;
+              const starting = starter && String(starter.catalogId || "") === String(p.id);
+              return '<div class="row-between"><div class="row">' +
+                '<span class="ovr-pill' + (p.ovr >= 90 ? " elite" : p.ovr >= 82 ? " great" : "") + '">' + p.ovr + "</span>" +
+                "<div><div style=\"font-weight:600\">" + esc(p.n) + "</div>" +
+                '<div class="small muted">' + esc(bucket) + " · " + esc(p.school) + "</div></div></div>" +
+                '<span class="small ' + (starting ? "win" : "muted") + '">' + (starting ? "Starting" : "Backup") + "</span></div>";
+            }).join("") + "</div>"
+        : '<p class="muted small">No shop players yet. Coins carry across seasons, so bank them or buy a legend now.</p>') +
+      '<div class="mt-12"><button type="button" class="btn btn-gold btn-block" data-act="open-shop">Open the All-Time Shop · ' + (state.coins || 0) + " coins</button></div>" +
+      "</div>";
   }
 
-  function formatDate(iso) {
-    try {
-      const d = new Date(iso);
-      return d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/Chicago" });
-    } catch (_) {
-      return String(iso).slice(0, 10);
+  /* ------------------------------------------------------------------ */
+  /* League panel                                                        */
+  /* ------------------------------------------------------------------ */
+  function renderLeague() {
+    $$("#leagueSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.sub === leagueSub));
+    if (!leagueConf) leagueConf = (team(state.teamId) || {}).conferenceId || DATA.conferences[0].id;
+    if (leagueSub === "poll") {
+      const ranked = rankedPoll();
+      const rows = ranked.slice(0, 25).map((r) => {
+        const t = team(r.id) || {};
+        const rec = r.rec || { w: 0, l: 0 };
+        const conf = CFBSim.conferenceRecord(resultsList(), r.id, DATA.teams);
+        return (
+          '<tr class="' + (String(r.id) === String(state.teamId) ? "mine" : "") + '">' +
+          '<td class="num">' + r.rank + "</td>" +
+          '<td><div class="team-cell"><img src="' + esc(logoFor(r.id)) + '" alt="" /><span>' + esc(t.shortName || t.name) + "</span></div></td>" +
+          '<td class="num">' + recStr(rec.w, rec.l) + "</td>" +
+          '<td class="num">' + esc(conf.w + "–" + conf.l) + "</td>" +
+          '<td class="num">' + (r.sos ? r.sos.toFixed(1) : "—") + "</td>" +
+          '<td class="num">' + signed(r.avgMargin) + "</td></tr>"
+        );
+      }).join("");
+      $("#leagueBody").innerHTML =
+        '<div class="table-wrap"><table class="table"><thead><tr>' +
+        "<th>#</th><th>Team</th><th>Rec</th><th>Conf</th><th>SOS</th><th>Margin</th></tr></thead>" +
+        "<tbody>" + rows + "</tbody></table></div>" +
+        '<p class="small muted">Sim poll: résumé first. Wins and quality wins drive it, extra losses are taxed, and brand only nudges.</p>';
+      return;
     }
+    const conf = DATA.conferences.find((c) => String(c.id) === String(leagueConf)) || DATA.conferences[0];
+    const standings = CFBSim.conferenceStandings(conf.id, DATA.fbsTeamIds, DATA.teams, resultsList());
+    const rows = standings.map((row, i) => {
+      const r = row.rec;
+      const diff = (r.pf || 0) - (r.pa || 0);
+      return (
+        '<tr class="' + (String(row.team.id) === String(state.teamId) ? "mine" : "") + '">' +
+        '<td class="num">' + (i + 1) + "</td>" +
+        '<td><div class="team-cell"><img src="' + esc(row.team.logo || logoFor(row.team.id)) + '" alt="" /><span>' + esc(row.team.shortName || row.team.name) + "</span></div></td>" +
+        '<td class="num">' + esc(row.conf.w + "–" + row.conf.l) + "</td>" +
+        '<td class="num">' + esc(r.w + "–" + r.l) + "</td>" +
+        '<td class="num">' + (r.pf || 0) + "</td>" +
+        '<td class="num">' + (r.pa || 0) + "</td>" +
+        '<td class="num">' + (diff > 0 ? "+" : "") + diff + "</td></tr>"
+      );
+    }).join("");
+    $("#leagueBody").innerHTML =
+      '<div class="filters" style="padding:0 0 8px"><select id="leagueConfSelect">' +
+      DATA.conferences.map((c) => '<option value="' + esc(c.id) + '"' + (String(c.id) === String(conf.id) ? " selected" : "") + ">" + esc(c.name) + "</option>").join("") +
+      "</select></div>" +
+      '<div class="table-wrap"><table class="table"><thead><tr>' +
+      "<th>#</th><th>Team</th><th>Conf</th><th>Overall</th><th>PF</th><th>PA</th><th>Diff</th></tr></thead>" +
+      "<tbody>" + (rows || '<tr><td colspan="7" class="empty">No teams.</td></tr>') + "</tbody></table></div>";
+    const sel = $("#leagueConfSelect");
+    if (sel) sel.addEventListener("change", () => { leagueConf = sel.value; renderLeague(); });
   }
 
-  function renderSchedule() {
-    const sched = (activeSchedules()[state.teamId] || []).slice().sort((a, b) => a.week - b.week || a.date.localeCompare(b.date));
-    const next = state.currentWeek;
-    const myT = effectiveTeam(state.teamId) || team(state.teamId);
-    const latestRanks = latestPollRanks();
-    const histCache = {};
-    function ranksEnteringWeek(week) {
-      if (histCache[week]) return histCache[week];
-      const prior = resultsBeforeWeek(week);
-      if (!prior.length) {
-        const map = {};
-        for (const id of DATA.fbsTeamIds) {
-          const ap = DATA.teams[id].apRank;
-          if (ap && ap <= 25) map[id] = ap;
-        }
-        histCache[week] = map;
-        return map;
-      }
-      histCache[week] = pollRankMap(prior, week);
-      return histCache[week];
-    }
-
-    function myRankForGame(g, played) {
-      if (played) {
-        const r = ranksEnteringWeek(g.week)[state.teamId];
-        return r && r <= 25 ? r : null;
-      }
-      let r = latestRanks[state.teamId] || null;
-      if (r == null && resultsList().length === 0) r = (myT && myT.apRank) || null;
-      return r && r <= 25 ? r : null;
-    }
-
-    function buildRow(g, opts) {
-      opts = opts || {};
-      const isPs = !!opts.postseason;
-      const oppId = isPs
-        ? (g.homeId === state.teamId ? g.awayId : g.homeId)
-        : g.opponentId;
-      const opp = team(oppId) || {
-        name: g.opponentName || "TBD",
-        logo: oppId ? `https://a.espncdn.com/i/teamlogos/ncaa/500/${oppId}.png` : "",
-        abbreviation: g.opponentAbbr || "TBD",
-        shortName: g.opponentName || "TBD",
-        overall: null,
-      };
-      const res = state.results[g.eventId];
-      const isCurrent = opts.isCurrent;
-      const where = isPs
-        ? escapeHtml(g.bowl || g.label || "Postseason")
-        : (g.neutralSite ? "Neutral" : g.homeAway === "home" ? "Home" : "Away") + " · " + formatDate(g.date);
-      let resultHtml = '<span class="result pending">—</span>';
-      if (res) {
-        const mine = res.homeId === state.teamId ? res.homeScore : res.awayScore;
-        const theirs = res.homeId === state.teamId ? res.awayScore : res.homeScore;
-        const win = mine > theirs;
-        const otTag = res.ot ? " OT" : "";
-        resultHtml = `<span class="result ${win ? "win" : "loss"}">${win ? "W" : "L"} ${mine}–${theirs}${otTag}</span>`;
-      }
-      const prefix = isPs
-        ? (g.homeId === state.teamId ? "vs" : "@")
-        : (g.homeAway === "home" ? "vs" : "@");
-      let oppRank;
-      if (res) {
-        if (isPs) oppRank = latestRanks[oppId] || null;
-        else oppRank = ranksEnteringWeek(g.week)[oppId] || null;
-      } else {
-        oppRank = latestRanks[oppId] || null;
-        if (oppRank == null && resultsList().length === 0) oppRank = (opp.apRank) || null;
-        if (oppRank && oppRank > 25) oppRank = null;
-      }
-      const myRank = myRankForGame(isPs ? { week: next } : g, !!res);
-      const oppEff = effectiveTeam(oppId) || opp;
-      const myOvr = myT && myT.overall != null ? myT.overall : "—";
-      const oppOvr = oppEff && oppEff.overall != null ? oppEff.overall : "—";
-      const weekLabel = isPs ? escapeHtml(shortRoundTag(g.round)) : ("W" + g.week);
-      const confLock = !isPs && isConferenceGameFor(state.teamId, g);
-      const editable = !isPs && isPreseasonEditable() && !confLock;
-      // Opponent rank ONLY on opponent (logo + name). Your rank ONLY next to "You".
-      const oppRankBadge = oppRank ? `<span class="rank-badge" title="Opponent rank">#${oppRank}</span>` : "";
-      const youRankSpan = myRank ? `<span class="you-rank" title="Your rank this week">#${myRank}</span> ` : "";
-      const pin = opts.pinned ? " pinned-next" : "";
-      const pinLabel = opts.pinned ? `<div class="next-game-label">${isPs ? "Your next game" : "Next up"}</div>` : "";
-      return `
-        <div class="game-row ${res ? "played" : ""} ${isCurrent ? "current" : ""}${isPs ? " postseason-row" : ""}${pin}${confLock ? " conf-locked" : ""}" data-event="${g.eventId}" data-opp="${oppId || ""}">
-          ${pinLabel}
-          <div class="week-num">${weekLabel}</div>
-          <div class="opp team-link" data-team-id="${oppId || ""}" title="View roster">
-            <span class="logo-wrap">
-              ${oppRank ? `<span class="logo-rank">${oppRank}</span>` : ""}
-              <img src="${opp.logo || ""}" alt="" width="28" height="28" onerror="this.style.visibility='hidden'" />
-            </span>
-            <div>
-              <div class="who">${prefix} ${oppRankBadge}${escapeHtml(opp.shortName || opp.name || "Opponent")}</div>
-              <div class="where">${where}${confLock ? " · Conf" : ""}${editable ? " · Non-conf" : ""}</div>
-              <div class="matchup-ovrs"><span class="ovr-mini">${youRankSpan}You ${myOvr}</span><span>·</span><span class="ovr-mini">Opp ${oppOvr}</span></div>
-            </div>
-          </div>
-          ${resultHtml}
-        </div>`;
-    }
-
-    // Identify next/current game to pin (regular or postseason)
-    let pinKey = null;
-    let pinIsPs = false;
-    if (state.phase === "regular") {
-      const cur = sched.find((g) => g.week === next && !state.results[g.eventId]);
-      if (cur) { pinKey = cur.eventId; pinIsPs = false; }
-      else {
-        const upcoming = sched.find((g) => !state.results[g.eventId] && g.week >= next);
-        if (upcoming) { pinKey = upcoming.eventId; pinIsPs = false; }
-      }
-    }
-    const psGames = postseasonGamesForUser();
-    if (!pinKey && psGames.length) {
-      const nextPs = psGames.find((g) => !state.results[g.eventId]);
-      if (nextPs) { pinKey = nextPs.eventId; pinIsPs = true; }
-      else if (state.phase !== "regular" && state.phase !== "complete") {
-        // fall back to last ps game if all played but still in postseason
-        pinKey = psGames[psGames.length - 1].eventId;
-        pinIsPs = true;
-      }
-    }
-
-    const rows = [];
-    // Pinned next game at top
-    if (pinKey) {
-      if (pinIsPs) {
-        const g = psGames.find((x) => x.eventId === pinKey);
-        if (g) rows.push(buildRow(g, { postseason: true, pinned: true, isCurrent: !state.results[g.eventId] }));
-      } else {
-        const g = sched.find((x) => x.eventId === pinKey);
-        if (g) {
-          rows.push(buildRow(g, {
-            pinned: true,
-            isCurrent: state.phase === "regular" && g.week === next && !state.results[g.eventId],
-          }));
-        }
-      }
-    }
-
-    for (const g of sched) {
-      if (pinKey && !pinIsPs && g.eventId === pinKey) continue; // already pinned
-      const isCurrent = state.phase === "regular" && g.week === next && !state.results[g.eventId];
-      rows.push(buildRow(g, { isCurrent }));
-    }
-    for (const g of psGames) {
-      if (pinKey && pinIsPs && g.eventId === pinKey) continue;
-      rows.push(buildRow(g, { postseason: true }));
-    }
-
-    let editHtml = "";
-    if (isPreseasonEditable()) {
-      editHtml = renderNonConfEditor(sched);
-    }
-
-    $("#scheduleList").innerHTML =
-      editHtml +
-      (rows.join("") || '<div class="empty">No schedule found for this team.</div>');
-
-    // Click opponent → depth chart
-    $("#scheduleList").querySelectorAll(".team-link[data-team-id]").forEach((el) => {
-      el.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const id = el.getAttribute("data-team-id");
-        if (id) openTeamRoster(id);
-      });
-    });
-    // Non-conf editor binds
-    const applyBtn = $("#btnApplyNonConf");
-    if (applyBtn) {
-      applyBtn.addEventListener("click", () => applyNonConfEditorForm());
-    }
-    const resetBtn = $("#btnResetNonConf");
-    if (resetBtn) {
-      resetBtn.addEventListener("click", () => {
-        state.nonConfOverrides = {};
-        save();
-        renderSchedule();
-        toast("Non-conference schedule restored");
-      });
-    }
+  /* ------------------------------------------------------------------ */
+  /* Stats panel                                                         */
+  /* ------------------------------------------------------------------ */
+  function leaderTable(rows, kind) {
+    const head = kind === "pass"
+      ? ["#", "Player", "Team", "Yds", "TD", "Cmp%"]
+      : kind === "rush"
+        ? ["#", "Player", "Team", "Yds", "TD", "Avg"]
+        : ["#", "Player", "Team", "Rec", "Yds", "TD"];
+    const body = rows.map((p, i) => {
+      const cells = kind === "pass"
+        ? [p.yds, p.td, (p.att ? ((p.comp / p.att) * 100).toFixed(1) : "—")]
+        : kind === "rush"
+          ? [p.yds, p.td, (p.att ? (p.yds / p.att).toFixed(1) : "—")]
+          : [p.rec, p.yds, p.td];
+      return (
+        "<tr><td class=\"num\">" + (i + 1) + "</td>" +
+        '<td><div style="font-weight:600">' + esc(p.name) + '</div><div class="small muted">' + esc(p.class || "") + "</div></td>" +
+        "<td>" + esc(teamName(p.teamId)) + "</td>" +
+        cells.map((c) => '<td class="num">' + c + "</td>").join("") + "</tr>"
+      );
+    }).join("");
+    return '<div class="table-wrap"><table class="table"><thead><tr>' +
+      head.map((h) => "<th>" + h + "</th>").join("") + "</tr></thead><tbody>" + body + "</tbody></table></div>";
   }
 
-  function renderNonConfEditor(sched) {
-    // Always edit against base slate non-conf weeks; show current (possibly overridden) opponent selected
-    const baseNonConf = (baseSchedules()[state.teamId] || [])
-      .filter((g) => !isConferenceGameFor(state.teamId, g))
-      .slice()
-      .sort((a, b) => a.week - b.week);
-    if (!baseNonConf.length) {
-      return `<div class="nonconf-editor"><div class="panel-head"><h2>Non-conference schedule</h2><p class="muted small">No editable non-conference games on this slate.</p></div></div>`;
+  function renderStats() {
+    $$("#statsSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.sub === statsSub));
+    const results = resultsList();
+    if (statsSub === "team") {
+      const tot = CFBSim.teamSeasonTotals(results, state.teamId);
+      const stats = CFBSim.accumulateSeasonStats(results, [state.teamId]);
+      const leaders = stats.teamLeaders(state.teamId);
+      const tiles = [
+        ["Points/game", tot.ppg.toFixed(1)],
+        ["Allowed/game", tot.papg.toFixed(1)],
+        ["Yards/game", tot.ypg.toFixed(0)],
+        ["Allowed/game", tot.ypaAllowed.toFixed(0)],
+        ["Pass ypg", tot.passYpg.toFixed(0)],
+        ["Rush ypg", tot.rushYpg.toFixed(0)],
+        ["Turnover diff", (tot.takeaways - tot.turnovers > 0 ? "+" : "") + (tot.takeaways - tot.turnovers)],
+        ["3rd down", tot.thirdPct ? (tot.thirdPct * 100).toFixed(0) + "%" : "—"],
+      ];
+      const pass = leaders.passing[0];
+      const rush = leaders.rushing[0];
+      const rec = leaders.receiving[0];
+      $("#statsBody").innerHTML =
+        '<div class="stat-grid">' + tiles.map(([k, v]) =>
+          '<div class="stat-tile"><strong>' + v + "</strong><span>" + k + "</span></div>").join("") + "</div>" +
+        '<div class="card mt-12"><div class="card-head"><span class="card-title">Season leaders</span>' +
+        '<span class="card-sub">' + tot.gp + " games</span></div>" +
+        '<div class="leaders">' +
+        '<div class="leader-block"><div class="eyebrow">Passing</div>' + (pass
+          ? '<div class="leader-row"><div class="who"><b>' + esc(pass.name) + "</b><span>" + pass.comp + "/" + pass.att + " · " + pass.td + " TD</span></div><div class=\"stat\">" + pass.yds + '<span>yards</span></div></div>'
+          : '<div class="empty">No passes yet.</div>') + "</div>" +
+        '<div class="leader-block"><div class="eyebrow">Rushing</div>' + (rush
+          ? '<div class="leader-row"><div class="who"><b>' + esc(rush.name) + "</b><span>" + rush.att + " att · " + rush.td + " TD</span></div><div class=\"stat\">" + rush.yds + '<span>yards</span></div></div>'
+          : '<div class="empty">No rushes yet.</div>') + "</div>" +
+        '<div class="leader-block"><div class="eyebrow">Receiving</div>' + (rec
+          ? '<div class="leader-row"><div class="who"><b>' + esc(rec.name) + "</b><span>" + rec.rec + " rec · " + rec.td + " TD</span></div><div class=\"stat\">" + rec.yds + '<span>yards</span></div></div>'
+          : '<div class="empty">No catches yet.</div>') + "</div>" +
+        "</div></div>";
+      return;
     }
-    const currentByWeek = {};
-    (sched || []).forEach((g) => {
-      if (!isConferenceGameFor(state.teamId, g)) currentByWeek[g.week] = g;
-    });
-    const myConf = (team(state.teamId) || {}).conferenceId;
-    const fbsOpts = DATA.fbsTeamIds
-      .filter((id) => id !== state.teamId)
-      .map((id) => DATA.teams[id])
-      .filter(Boolean)
-      .sort((a, b) => (a.shortName || a.name).localeCompare(b.shortName || b.name));
+    if (statsSub === "fbs") {
+      if (!results.length) {
+        $("#statsBody").innerHTML = '<div class="empty">Sim a week to build the FBS leaderboard.</div>';
+        return;
+      }
+      const stats = CFBSim.accumulateSeasonStats(results);
+      $("#statsBody").innerHTML =
+        '<div class="section-head"><h2>Passing</h2><span class="card-sub">Top 15</span></div>' +
+        leaderTable(stats.leaders.passing.slice(0, 15), "pass") +
+        '<div class="section-head mt-16"><h2>Rushing</h2><span class="card-sub">Top 15</span></div>' +
+        leaderTable(stats.leaders.rushing.slice(0, 15), "rush") +
+        '<div class="section-head mt-16"><h2>Receiving</h2><span class="card-sub">Top 15</span></div>' +
+        leaderTable(stats.leaders.receiving.slice(0, 15), "rec");
+      return;
+    }
+    // Team units
+    const rows = fbsTeams().map((t) => {
+      const tot = CFBSim.teamSeasonTotals(results, t.id);
+      return { t, tot };
+    }).filter((r) => r.tot.gp > 0);
+    if (!rows.length) {
+      $("#statsBody").innerHTML = '<div class="empty">Sim a week to see team units.</div>';
+      return;
+    }
+    rows.sort((a, b) => b.tot.ppg - a.tot.ppg);
+    const off = rows.slice(0, 20);
+    const def = rows.slice().sort((a, b) => a.tot.papg - b.tot.papg).slice(0, 20);
+    const unitTable = (list, valueKey, label) =>
+      '<div class="table-wrap"><table class="table"><thead><tr><th>#</th><th>Team</th><th>' + label + "</th><th>YPG</th></tr></thead><tbody>" +
+      list.map((r, i) =>
+        '<tr class="' + (String(r.t.id) === String(state.teamId) ? "mine" : "") + '">' +
+        '<td class="num">' + (i + 1) + "</td>" +
+        '<td><div class="team-cell"><img src="' + esc(r.t.logo || logoFor(r.t.id)) + '" alt="" /><span>' + esc(r.t.shortName) + "</span></div></td>" +
+        '<td class="num">' + r.tot[valueKey].toFixed(1) + "</td>" +
+        '<td class="num">' + (valueKey === "ppg" ? r.tot.ypg : r.tot.ypaAllowed).toFixed(0) + "</td></tr>"
+      ).join("") + "</tbody></table></div>";
+    $("#statsBody").innerHTML =
+      '<div class="section-head"><h2>Best offenses</h2><span class="card-sub">Points per game</span></div>' +
+      unitTable(off, "ppg", "PPG") +
+      '<div class="section-head mt-16"><h2>Best defenses</h2><span class="card-sub">Points allowed</span></div>' +
+      unitTable(def, "papg", "PAPG");
+  }
 
-    const slots = baseNonConf.map((baseG) => {
-      const cur = currentByWeek[baseG.week] || baseG;
-      const options = fbsOpts
-        .map((t) => {
-          const sameConf = myConf && t.conferenceId === myConf && myConf !== "18";
-          if (sameConf) return ""; // can't pick conference foes as "non-conf"
-          const sel = String(t.id) === String(cur.opponentId) ? "selected" : "";
-          const ovr = t.overall != null ? ` · OVR ${t.overall}` : "";
-          const ap = t.apRank ? ` · AP #${t.apRank}` : "";
-          return `<option value="${t.id}" ${sel}>${escapeHtml(t.shortName || t.name)}${ovr}${ap}</option>`;
-        })
-        .join("");
-      const ha = cur.homeAway === "away" ? "away" : "home";
-      return `<div class="nonconf-slot" data-week="${baseG.week}">
-        <div class="nonconf-week">Week ${baseG.week}</div>
-        <select class="nonconf-opp" aria-label="Non-conference opponent week ${baseG.week}">${options}</select>
-        <select class="nonconf-ha" aria-label="Home or away">
-          <option value="home" ${ha === "home" ? "selected" : ""}>Home</option>
-          <option value="away" ${ha === "away" ? "selected" : ""}>Away</option>
-        </select>
-      </div>`;
+  /* ------------------------------------------------------------------ */
+  /* Postseason panel                                                    */
+  /* ------------------------------------------------------------------ */
+  function bracketTeamRow(game, side, seeds) {
+    const id = side === "home" ? game.homeId : game.awayId;
+    const box = state.results[game.eventId];
+    if (!id) return '<div class="bracket-team tbd"><span></span><span></span><span>TBD</span><span></span></div>';
+    const seed = seeds && seeds[id] ? seeds[id] : null;
+    const score = box ? (side === "home" ? box.homeScore : box.awayScore) : null;
+    const won = box && CFBSim.winnerId(box) === id;
+    return (
+      '<div class="bracket-team' + (won ? " winner" : "") + '">' +
+      '<span class="seed">' + (seed ? "#" + seed : "") + "</span>" +
+      '<img src="' + esc(logoFor(id)) + '" alt="" />' +
+      "<span>" + esc(teamName(id)) + "</span>" +
+      '<span class="score">' + (score == null ? "" : score) + "</span></div>"
+    );
+  }
+
+  function renderPostseason() {
+    if (!state.postseason || !state.postseason.field) {
+      const ranked = rankedPoll();
+      const champs = conferenceChamps();
+      let field = [];
+      try {
+        field = CFBSim.selectCfpField(ranked, DATA.teams, champs);
+      } catch (e) { field = []; }
+      const bySeed = {};
+      field.forEach((f) => { bySeed[f.seed] = f; });
+      const chips = field.map((f) =>
+        '<div class="field-chip' + (String(f.teamId) === String(state.teamId) ? " is-mine" : "") + '">' +
+        '<span class="seed">' + f.seed + "</span>" +
+        '<img src="' + esc(logoFor(f.teamId)) + '" alt="" />' +
+        "<span>" + esc(teamName(f.teamId)) + "</span></div>").join("");
+      $("#postseasonBody").innerHTML =
+        '<div class="card"><div class="card-head"><span class="card-title">CFP picture</span>' +
+        '<span class="card-sub">' + (state.phase === "regular" ? "Projection" : "Locked") + "</span></div>" +
+        (chips ? '<div class="field-grid">' + chips + "</div>" : '<div class="empty">No field yet — sim some games.</div>') +
+        '<p class="small muted mt-12">Seeds 1–4 are the four highest-ranked conference champions and get byes. The other eight play in the first round, with the higher seed hosting.</p></div>' +
+        '<div class="card"><div class="card-head"><span class="card-title">Postseason format</span></div>' +
+        '<p class="small muted">12-team CFP · 5 auto bids (ACC, Big Ten, Big 12, SEC champions + best Group of Six team) · 7 at-large. Everyone else with six wins goes bowling — 42 bowls with real conference tie-ins.</p>' +
+        '<div class="mt-12"><button type="button" class="btn btn-primary" data-act="advance">' +
+        (state.phase === "regular" ? (state.currentWeek > maxWeek() ? "Start postseason" : "Sim Week " + state.currentWeek) : "Sim " + esc((ROUND_LABEL[state.phase] || "").toLowerCase())) +
+        "</button></div></div>";
+      return;
+    }
+    const pkg = state.postseason.pkg;
+    const seeds = {};
+    (state.postseason.field || []).forEach((f) => { seeds[f.teamId] = f.seed; });
+    const games = postseasonGames();
+    const cols = ROUND_ORDER.map((round) => {
+      const list = games.filter((g) => g.round === round);
+      if (!list.length) {
+        return '<div class="bracket-col"><div class="bracket-round">' + esc(ROUND_LABEL[round]) + "</div>" +
+          '<div class="bracket-game"><div class="bracket-team tbd"><span></span><span></span><span>TBD</span><span></span></div>' +
+          '<div class="bracket-team tbd"><span></span><span></span><span>TBD</span><span></span></div></div></div>';
+      }
+      return '<div class="bracket-col"><div class="bracket-round">' + esc(ROUND_LABEL[round]) + "</div>" +
+        list.map((g) =>
+          '<div class="bracket-game' + (isUserGame(g) ? " is-mine" : "") + '">' +
+          '<div class="bracket-bowl">' + esc(g.bowl || g.label || "") + "</div>" +
+          bracketTeamRow(g, "home", seeds) + bracketTeamRow(g, "away", seeds) + "</div>"
+        ).join("") + "</div>";
     }).join("");
 
-    const nEdits = Object.keys(state.nonConfOverrides || {}).length;
-    return `<div class="nonconf-editor">
-      <div class="panel-head">
-        <h2>Edit non-conference schedule</h2>
-        <p class="muted small">Preseason only · conference games stay locked. Pick tougher non-con for Top 25 win bonuses.</p>
-      </div>
-      <div class="nonconf-slots">${slots}</div>
-      <div class="nonconf-actions">
-        <button type="button" class="btn btn-primary" id="btnApplyNonConf">Save non-con matchups</button>
-        <button type="button" class="btn btn-ghost" id="btnResetNonConf" ${nEdits ? "" : "disabled"}>Reset non-con</button>
-      </div>
-    </div>`;
-  }
+    const champion = (() => {
+      const champGame = games.find((g) => g.round === "cfp-championship" && state.results[g.eventId]);
+      if (!champGame) return null;
+      return CFBSim.winnerId(state.results[champGame.eventId]);
+    })();
 
-  function applyNonConfEditorForm() {
-    if (!isPreseasonEditable()) {
-      toast("Non-con edits only in preseason");
-      return;
-    }
-    const overrides = {};
-    const baseList = baseSchedules()[state.teamId] || [];
-    $$(".nonconf-slot").forEach((slot) => {
-      const week = Number(slot.getAttribute("data-week"));
-      const oppSel = slot.querySelector(".nonconf-opp");
-      const haSel = slot.querySelector(".nonconf-ha");
-      if (!Number.isFinite(week) || !oppSel) return;
-      const base = baseList.find((g) => Number(g.week) === week && !isConferenceGameFor(state.teamId, g));
-      if (!base) return;
-      const opponentId = oppSel.value;
-      const homeAway = haSel ? haSel.value : "home";
-      const baseHa = base.homeAway === "away" ? "away" : "home";
-      if (String(opponentId) !== String(base.opponentId) || homeAway !== baseHa) {
-        overrides[String(week)] = { opponentId, homeAway, neutralSite: false };
-      }
-    });
-    state.nonConfOverrides = overrides;
-    save();
-    renderSchedule();
-    const n = Object.keys(overrides).length;
-    toast(n ? `Saved ${n} non-con edit${n > 1 ? "s" : ""}` : "Non-con matches base slate");
-  }
+    const fieldChips = (state.postseason.field || []).map((f) =>
+      '<div class="field-chip' + (String(f.teamId) === String(state.teamId) ? " is-mine" : "") + '">' +
+      '<span class="seed">' + f.seed + "</span>" +
+      '<img src="' + esc(logoFor(f.teamId)) + '" alt="" />' +
+      "<span>" + esc(teamName(f.teamId)) + "</span></div>").join("");
 
-  async function openTeamRoster(teamId) {
-    if (!teamId || !DATA.teams[teamId]) {
-      toast("No roster for that team");
-      return;
-    }
-    const sel = $("#depthTeamSelect");
-    if (sel) {
-      // Ensure option exists
-      let found = false;
-      for (const opt of sel.options) {
-        if (opt.value === String(teamId)) { found = true; break; }
-      }
-      if (!found) {
-        const t = DATA.teams[teamId];
-        const opt = document.createElement("option");
-        opt.value = teamId;
-        opt.textContent = t.shortName || t.name;
-        sel.appendChild(opt);
-      }
-      sel.value = String(teamId);
-    }
-    switchTab("depth");
-    await renderDepth();
-    const t = effectiveTeam(teamId) || team(teamId);
-    toast(`${t.shortName || t.name} · OVR ${t.overall != null ? t.overall : "—"}`);
-  }
-
-  function shortRoundTag(round) {
-    return {
-      "conf-champ": "CC",
-      "cfp-first": "R1",
-      "cfp-quarters": "QF",
-      "cfp-semis": "SF",
-      "cfp-championship": "NC",
-      bowl: "BWL",
-    }[round] || "PS";
-  }
-
-  function postseasonGamesForUser() {
-    if (!state.postseason || !state.postseason.games) return [];
-    return state.postseason.games.filter(
-      (g) => g.homeId === state.teamId || g.awayId === state.teamId
-    );
-  }
-
-  function renderBox() {
-    const el = $("#boxScore");
-    const sched = activeSchedules()[state.teamId] || [];
-    let last = null;
-    for (const g of sched) {
-      if (state.results[g.eventId]) last = state.results[g.eventId];
-    }
-    // Prefer latest postseason game if any
-    for (const g of postseasonGamesForUser()) {
-      if (state.results[g.eventId]) last = state.results[g.eventId];
-    }
-    if (!last) {
-      el.innerHTML = '<div class="box-empty">Sim a week to see your box score.</div>';
-      return;
-    }
-    el.innerHTML = boxHtml(last);
-  }
-
-  function boxHtml(res) {
-    const home = team(res.homeId) || { abbreviation: "HOME", logo: "", name: "Home" };
-    const away = team(res.awayId) || { abbreviation: "AWAY", logo: "", name: "Away" };
-    const homeWin = res.homeScore > res.awayScore;
-    const hs = res.homeStats;
-    const as = res.awayStats;
-    const rows = [
-      ["Total yards", as.totalYds, hs.totalYds],
-      ["Pass yards", as.passYds, hs.passYds],
-      ["Rush yards", as.rushYds, hs.rushYds],
-      ["Pass C/A", `${as.completions}/${as.passAtt}`, `${hs.completions}/${hs.passAtt}`],
-      ["Rush att", as.rushAtt, hs.rushAtt],
-      ["Turnovers", as.turnovers, hs.turnovers],
-      ["3rd downs", `${as.thirdDownConv}/${as.thirdDownAtt}`, `${hs.thirdDownConv}/${hs.thirdDownAtt}`],
-      ["Time of poss", as.timeOfPoss, hs.timeOfPoss],
-    ];
-    const midParts = [];
-    if (res.bowl || res.label) midParts.push(res.bowl || res.label);
-    else midParts.push("Week " + res.week);
-    if (res.ot) midParts.push(res.otPeriods && res.otPeriods > 1 ? res.otPeriods + "OT" : "OT");
-    if (res.neutralSite) midParts.push("Neutral");
-    const mid = midParts.join(" · ");
-
-    function leadersBlock(label, leaders) {
-      const p = leaders.passing;
-      const r = leaders.rushing[0];
-      const wr = leaders.receiving[0];
-      return `
-        <div class="stat-block">
-          <h3>${escapeHtml(label)} leaders</h3>
-          <div class="leader-line"><strong>Pass</strong> ${escapeHtml(p.name)} ${p.comp}/${p.att}, ${p.yds} yds, ${p.td} TD, ${p.int} INT</div>
-          <div class="leader-line"><strong>Rush</strong> ${escapeHtml(r.name)} ${r.att} car, ${r.yds} yds, ${r.td} TD</div>
-          <div class="leader-line"><strong>Rec</strong> ${escapeHtml(wr.name)} ${wr.rec} rec, ${wr.yds} yds, ${wr.td} TD</div>
-        </div>`;
-    }
-
-    return `
-      <div class="box-card">
-        <div class="box-scoreline">
-          <div class="box-team ${!homeWin ? "winner" : ""}">
-            <img src="${away.logo}" alt="" onerror="this.style.visibility='hidden'" />
-            <div class="tname">${escapeHtml(away.abbreviation)}</div>
-            <div class="tscore">${res.awayScore}</div>
-          </div>
-          <div class="box-mid">${escapeHtml(mid)}<br/>FINAL</div>
-          <div class="box-team ${homeWin ? "winner" : ""}">
-            <img src="${home.logo}" alt="" onerror="this.style.visibility='hidden'" />
-            <div class="tname">${escapeHtml(home.abbreviation)}</div>
-            <div class="tscore">${res.homeScore}</div>
-          </div>
-        </div>
-        <div class="stat-grid">
-          <div class="stat-block">
-            <h3>Team stats</h3>
-            ${rows
-              .map(
-                ([label, a, h]) => `
-              <div class="stat-row">
-                <div class="l">${a}</div>
-                <div class="c">${label}</div>
-                <div class="r">${h}</div>
-              </div>`
-              )
-              .join("")}
-            <div class="stat-row" style="margin-top:6px">
-              <div class="l muted">${escapeHtml(away.abbreviation)}</div>
-              <div class="c"></div>
-              <div class="r muted">${escapeHtml(home.abbreviation)}</div>
-            </div>
-          </div>
-          ${leadersBlock(away.abbreviation, res.awayLeaders)}
-          ${leadersBlock(home.abbreviation, res.homeLeaders)}
-        </div>
-      </div>`;
-  }
-
-  function renderStandings() {
-    const t = team(state.teamId);
-    const confId = t.conferenceId;
-    const confName = t.conference;
-    $("#standingsTitle").textContent = confName + " standings";
-    const members = DATA.fbsTeamIds
-      .map((id) => DATA.teams[id])
-      .filter((x) => x.conferenceId === confId);
-
-    const rows = members
-      .map((m) => {
-        const rec = CFBSim.teamRecord(resultsList().filter((g) => !g.bowl || g.round === "conf-champ"), m.id);
-        const conf = CFBSim.conferenceRecord(resultsList(), m.id, DATA.teams);
-        return { m, rec, conf };
-      })
-      .sort((a, b) => {
-        const aw = a.conf.w + a.conf.l ? a.conf.w / (a.conf.w + a.conf.l) : 0;
-        const bw = b.conf.w + b.conf.l ? b.conf.w / (b.conf.w + b.conf.l) : 0;
-        if (bw !== aw) return bw - aw;
-        if (b.conf.w !== a.conf.w) return b.conf.w - a.conf.w;
-        const aow = a.rec.w + a.rec.l ? a.rec.w / (a.rec.w + a.rec.l) : 0;
-        const bow = b.rec.w + b.rec.l ? b.rec.w / (b.rec.w + b.rec.l) : 0;
-        if (bow !== aow) return bow - aow;
-        return b.rec.margin - a.rec.margin;
-      });
-
-    $("#standingsTable").innerHTML = `
-      <table class="rank-table">
-        <thead><tr><th>#</th><th>Team</th><th>Conf</th><th>Overall</th><th>PF</th><th>PA</th></tr></thead>
-        <tbody>
-          ${rows
-            .map((row, i) => {
-              const mine = row.m.id === state.teamId ? "mine" : "";
-              return `<tr class="${mine} team-row-link" data-team-id="${row.m.id}" title="View roster">
-                <td>${i + 1}</td>
-                <td><div class="team-cell"><img src="${row.m.logo}" alt="" onerror="this.style.visibility='hidden'" /><span>${escapeHtml(row.m.shortName || row.m.name)}</span></div></td>
-                <td>${row.conf.w}–${row.conf.l}</td>
-                <td>${row.rec.w}–${row.rec.l}</td>
-                <td>${row.rec.pf}</td>
-                <td>${row.rec.pa}</td>
-              </tr>`;
-            })
-            .join("")}
-        </tbody>
-      </table>`;
-    $("#standingsTable").querySelectorAll("[data-team-id]").forEach((el) => {
-      el.addEventListener("click", () => openTeamRoster(el.getAttribute("data-team-id")));
-    });
-  }
-
-  function currentPollWeek() {
-    if (state.phase === "regular") return state.currentWeek;
-    return maxWeek() + 1;
-  }
-
-  function renderTop25() {
-    const poll = CFBSim.computeTop25(
-      DATA.fbsTeamIds,
-      DATA.teams,
-      resultsList(),
-      activeSchedules(),
-      currentPollWeek()
-    ).slice(0, 25);
-    $("#top25Table").innerHTML = `
-      <table class="rank-table">
-        <thead><tr><th>Rk</th><th>Team</th><th>Rec</th><th>SOS</th><th>Margin</th></tr></thead>
-        <tbody>
-          ${poll
-            .map((row) => {
-              const t = team(row.id);
-              const mine = row.id === state.teamId ? "mine" : "";
-              return `<tr class="${mine} team-row-link" data-team-id="${row.id}" title="View roster">
-                <td>${row.rank}</td>
-                <td><div class="team-cell"><img src="${t.logo}" alt="" onerror="this.style.visibility='hidden'" /><span>${escapeHtml(t.shortName || t.name)}</span></div></td>
-                <td>${row.rec.w}–${row.rec.l}</td>
-                <td>${row.sos.toFixed(1)}</td>
-                <td>${row.avgMargin >= 0 ? "+" : ""}${row.avgMargin.toFixed(1)}</td>
-              </tr>`;
-            })
-            .join("")}
-        </tbody>
-      </table>`;
-    $("#top25Table").querySelectorAll("[data-team-id]").forEach((el) => {
-      el.addEventListener("click", () => openTeamRoster(el.getAttribute("data-team-id")));
-    });
-  }
-
-  function fmtRate(n, digits) {
-    if (n == null || !Number.isFinite(n)) return "—";
-    return n.toFixed(digits == null ? 1 : digits);
-  }
-
-  function medalCell(rank) {
-    if (rank === 1) return '<span class="medal medal-gold" title="1st">1</span>';
-    if (rank === 2) return '<span class="medal medal-silver" title="2nd">2</span>';
-    if (rank === 3) return '<span class="medal medal-bronze" title="3rd">3</span>';
-    return `<span class="rank-num">${rank}</span>`;
-  }
-
-  function renderSeasonStats() {
-    const el = $("#seasonStats");
-    if (!el) return;
-    const list = resultsList();
-    if (!list.length) {
-      el.innerHTML = '<div class="box-empty">Sim games to accumulate season stats for your roster.</div>';
-      return;
-    }
-    const agg = CFBSim.accumulateSeasonStats(list, null);
-    const mine = agg.teamLeaders(state.teamId);
-    const t = team(state.teamId);
-    const q = agg.qualifiers || {};
-    const qNote = q.passing
-      ? `FBS boards ranked by season totals (Yds) · medals for top 3 · min ${q.passing.minGames} games (pass ≥${q.passing.minAttPerGame * q.passing.minGames} att · rush ≥${q.rushing.minAttPerGame * q.rushing.minGames} att · rec ≥${q.receiving.minRecPerGame * q.receiving.minGames} rec).`
-      : "FBS boards ranked by season yard totals with min-game qualifiers. Medals on top 3 only.";
-
-    function teamAbbrev(tid) {
-      const tm = team(tid);
-      return tm ? escapeHtml(tm.abbreviation || "") : "";
-    }
-
-    function playerCell(p) {
-      const teamCell = p.teamId ? `<span class="muted small"> · ${teamAbbrev(p.teamId)}</span>` : "";
-      return `${escapeHtml(p.name)}${teamCell}`;
-    }
-
-    function rankCell(rank, useMedals) {
-      if (useMedals) return medalCell(rank);
-      return `<span class="rank-num">${rank}</span>`;
-    }
-
-    /** useMedals: true only for FBS leaderboards (not team tables). */
-    function passTable(rows, limit, useMedals) {
-      const slice = rows.slice(0, limit);
-      if (!slice.length) return '<p class="muted small">No qualified passing stats yet.</p>';
-      return `<table class="rank-table stats-table">
-        <thead><tr><th>#</th><th>Player</th><th>Yr</th><th>G</th><th>Yds</th><th>TD</th><th>C/A</th><th>INT</th></tr></thead>
-        <tbody>${slice.map((p, i) => {
-          const rank = i + 1;
-          return `<tr>
-            <td class="rank-col">${rankCell(rank, useMedals)}</td>
-            <td>${playerCell(p)}</td>
-            <td>${classBadge(p.class) || "—"}</td>
-            <td>${p.gp || 0}</td>
-            <td class="stat-lead">${p.yds}</td>
-            <td>${p.td}</td>
-            <td>${p.comp}/${p.att}</td>
-            <td>${p.int}</td>
-          </tr>`;
-        }).join("")}</tbody></table>`;
-    }
-    function rushTable(rows, limit, useMedals) {
-      const slice = rows.slice(0, limit);
-      if (!slice.length) return '<p class="muted small">No qualified rushing stats yet.</p>';
-      return `<table class="rank-table stats-table">
-        <thead><tr><th>#</th><th>Player</th><th>Yr</th><th>G</th><th>Yds</th><th>TD</th><th>Att</th></tr></thead>
-        <tbody>${slice.map((p, i) => {
-          const rank = i + 1;
-          return `<tr>
-            <td class="rank-col">${rankCell(rank, useMedals)}</td>
-            <td>${playerCell(p)}</td>
-            <td>${classBadge(p.class) || "—"}</td>
-            <td>${p.gp || 0}</td>
-            <td class="stat-lead">${p.yds}</td>
-            <td>${p.td}</td>
-            <td>${p.att}</td>
-          </tr>`;
-        }).join("")}</tbody></table>`;
-    }
-    function recTable(rows, limit, useMedals) {
-      const slice = rows.slice(0, limit);
-      if (!slice.length) return '<p class="muted small">No qualified receiving stats yet.</p>';
-      return `<table class="rank-table stats-table">
-        <thead><tr><th>#</th><th>Player</th><th>Yr</th><th>G</th><th>Yds</th><th>TD</th><th>Rec</th></tr></thead>
-        <tbody>${slice.map((p, i) => {
-          const rank = i + 1;
-          return `<tr>
-            <td class="rank-col">${rankCell(rank, useMedals)}</td>
-            <td>${playerCell(p)}</td>
-            <td>${classBadge(p.class) || "—"}</td>
-            <td>${p.gp || 0}</td>
-            <td class="stat-lead">${p.yds}</td>
-            <td>${p.td}</td>
-            <td>${p.rec}</td>
-          </tr>`;
-        }).join("")}</tbody></table>`;
-    }
-
-    el.innerHTML = `
-      <div class="stats-section">
-        <h3>${escapeHtml(t.shortName || t.name)} leaders</h3>
-        <p class="muted small stats-note">Season totals · sorted by yards. Plain 1–3 ranks (no medals).</p>
-        <div class="stats-grid">
-          <div class="stat-block"><h3>Passing</h3>${passTable(mine.passing, 5, false)}</div>
-          <div class="stat-block"><h3>Rushing</h3>${rushTable(mine.rushing, 6, false)}</div>
-          <div class="stat-block"><h3>Receiving</h3>${recTable(mine.receiving, 6, false)}</div>
-        </div>
-      </div>
-      <div class="stats-section">
-        <h3>FBS leaders</h3>
-        <p class="muted small stats-note">${escapeHtml(qNote)}</p>
-        <div class="stats-grid">
-          <div class="stat-block"><h3>Passing yards</h3>${passTable(agg.leaders.passing, 10, true)}</div>
-          <div class="stat-block"><h3>Rushing yards</h3>${rushTable(agg.leaders.rushing, 10, true)}</div>
-          <div class="stat-block"><h3>Receiving yards</h3>${recTable(agg.leaders.receiving, 10, true)}</div>
-        </div>
-      </div>`;
-  }
-
-  /* ---------- Depth chart ---------- */
-  async function renderDepth() {
-    const el = $("#depthChart");
-    const sel = $("#depthTeamSelect");
-    if (!sel.options.length) {
-      const t = team(state.teamId);
-      const sched = activeSchedules()[state.teamId] || [];
-      const oppIds = new Set();
-      for (const g of sched) {
-        if (g.opponentId) oppIds.add(String(g.opponentId));
-      }
-      const opts = [];
-      opts.push(`<option value="${t.id}">${escapeHtml(t.shortName || t.name)} (yours)</option>`);
-      // Opponents first
-      for (const oid of oppIds) {
-        if (oid === String(t.id)) continue;
-        const opp = team(oid);
-        if (!opp || !opp.isFbs) continue;
-        opts.push(`<option value="${opp.id}">${escapeHtml(opp.shortName || opp.name)} · OVR ${opp.overall != null ? opp.overall : "—"}</option>`);
-      }
-      opts.push(`<option disabled>────────</option>`);
-      for (const id of DATA.fbsTeamIds) {
-        if (id === t.id || oppIds.has(String(id))) continue;
-        const o = DATA.teams[id];
-        if (!o) continue;
-        opts.push(`<option value="${o.id}">${escapeHtml(o.shortName || o.name)} · OVR ${o.overall != null ? o.overall : "—"}</option>`);
-      }
-      sel.innerHTML = opts.join("");
-    }
-    const tid = sel.value || state.teamId;
-    const roster = await effectiveRoster(tid);
-    const t = team(tid);
-    if (!roster || !roster.players || !roster.players.length) {
-      el.innerHTML = `<div class="box-empty">No roster available for ${escapeHtml(t.shortName || t.name)}.</div>`;
-      return;
-    }
-    const order = ["QB", "RB", "WR", "TE", "OL", "DL", "LB", "DB", "K", "P"];
-    const labels = { QB: "Quarterbacks", RB: "Running backs", WR: "Wide receivers", TE: "Tight ends", OL: "Offensive line", DL: "Defensive line", LB: "Linebackers", DB: "Defensive backs", K: "Kickers", P: "Punters" };
-    el.innerHTML = `
-      <div class="depth-head">
-        <img src="${t.logo}" alt="" width="36" height="36" onerror="this.style.visibility='hidden'" />
-        <div>
-          <strong>${escapeHtml(t.shortName || t.name)} depth chart</strong>
-          <div class="muted small">Team OVR <strong>${(effectiveTeam(tid)||t).overall != null ? (effectiveTeam(tid)||t).overall : "—"}</strong> · Off ${(effectiveTeam(tid)||t).offense != null ? (effectiveTeam(tid)||t).offense : "—"} · Def ${(effectiveTeam(tid)||t).defense != null ? (effectiveTeam(tid)||t).defense : "—"} · ${roster.players.length} players · ${(roster.ovrSource||"").indexOf("teamcrafters")>=0?"CFB27 OVRs":"ESPN base"}${(roster.players||[]).filter(p=>p.src==="alltime").length ? " + " + (roster.players||[]).filter(p=>p.src==="alltime").length + " all-time" : ""}${(roster.players||[]).some(p=>p.ovr!=null) ? " · depth by OVR" : ""}${String(tid)===String(state.teamId) && (state.ownedPlayerIds||[]).length ? " · shop active" : ""}</div>
-        </div>
-      </div>
-      <div class="depth-grid">
-        ${order
-          .map((pos) => {
-            const idxs = roster.depth[pos] || [];
-            if (!idxs.length) return "";
-            return `
-              <div class="depth-group">
-                <h3>${labels[pos] || pos}</h3>
-                <ol>
-                  ${idxs
-                    .map((i, slot) => {
-                      const p = roster.players[i];
-                      if (!p) return "";
-                      const isAt = p.src === "alltime" || String(p.c || "").toUpperCase() === "AT";
-                      let badge = "";
-                      if (isAt) badge = `<span class="class-badge at" title="All-time shop">AT</span>`;
-                      else if (p.src === "tc") badge = `<span class="class-badge" title="TeamCrafters CFB27">TC</span>`;
-                      else badge = classBadge(p.c);
-                      const ovr = p.ovr != null ? `<span class="ovr-pill ${p.ovr>=95?"elite":p.ovr>=88?"great":""}" title="Overall">${p.ovr}</span>` : "";
-                      const name = escapeHtml(p.n || "");
-                      return `<li class="depth-row"><span class="depth-slot">${slot + 1}</span><span class="jersey">#${escapeHtml(p.j || "—")}</span><span class="pname" title="${name}">${name}</span><span class="depth-meta">${badge}${ovr}<span class="pos-tag">${escapeHtml(p.p || "")}</span></span></li>`;
-                    })
-                    .join("")}
-                </ol>
-              </div>`;
-          })
-          .join("")}
-      </div>`;
-  }
-
-  /* ---------- Postseason panel ---------- */
-  function renderPostseason() {
-    const el = $("#postseasonPanel");
-    if (state.phase === "regular" && state.currentWeek <= maxWeek()) {
-      el.innerHTML = '<div class="box-empty">Finish the regular season to unlock the postseason bracket and bowls.</div>';
-      return;
-    }
-    if (!state.postseason) {
-      el.innerHTML = '<div class="box-empty">Click <strong>Start postseason</strong> to build conference championships, the 12-team CFP, and bowls.</div>';
-      return;
-    }
-
-    const ps = state.postseason;
-    const field = ps.field || [];
-    let html = "";
-
-    html += `<div class="panel-head"><h2>12-Team CFP Field</h2><p class="muted small">Seeds 1–4 earn first-round byes. Auto bids: ACC, Big Ten, Big 12, SEC champs + highest-ranked G6 team; remaining at-large by sim poll.</p></div>`;
-    html += `<div class="cfp-field">`;
-    for (const f of field) {
-      const t = team(f.teamId);
-      const mine = f.teamId === state.teamId ? "mine" : "";
-      html += `<div class="cfp-seed ${mine}"><span class="seed">#${f.seed}</span><img src="${t.logo}" alt="" onerror="this.style.visibility='hidden'" /><span class="nm">${escapeHtml(t.shortName || t.name)}</span><span class="tag">${f.autoBid ? "Auto" : "At-large"}</span></div>`;
-    }
-    html += `</div>`;
-
-    const rounds = [
-      { key: "conf-champ", title: "Conference Championships" },
-      { key: "cfp-first", title: "CFP First Round" },
-      { key: "bowl", title: "Other Bowls" },
-      { key: "cfp-quarters", title: "CFP Quarterfinals" },
-      { key: "cfp-semis", title: "CFP Semifinals" },
-      { key: "cfp-championship", title: "CFP National Championship" },
-    ];
-
-    for (const round of rounds) {
-      const games = (ps.games || []).filter((g) => g.round === round.key);
-      if (!games.length) continue;
-      html += `<div class="ps-round"><h3>${round.title}</h3>`;
-      for (const g of games) {
-        const home = team(g.homeId) || { shortName: "TBD", logo: "" };
-        const away = team(g.awayId) || { shortName: "TBD", logo: "" };
-        const res = state.results[g.eventId];
-        let score = '<span class="muted">vs</span>';
-        if (res) {
-          score = `<span class="ps-score">${res.awayScore} – ${res.homeScore}</span>`;
-        }
-        const mine = g.homeId === state.teamId || g.awayId === state.teamId ? "mine" : "";
-        html += `
-          <div class="ps-game ${mine}">
-            <div class="ps-bowl">${escapeHtml(g.bowl || g.label || "")}</div>
-            <div class="ps-teams">
-              <div class="ps-side"><img src="${away.logo || ""}" alt="" onerror="this.style.visibility='hidden'" />${escapeHtml(away.shortName || away.name || "TBD")}${g.seedAway ? " <span class='muted'>(" + g.seedAway + ")</span>" : ""}</div>
-              ${score}
-              <div class="ps-side"><img src="${home.logo || ""}" alt="" onerror="this.style.visibility='hidden'" />${escapeHtml(home.shortName || home.name || "TBD")}${g.seedHome ? " <span class='muted'>(" + g.seedHome + ")</span>" : ""}</div>
-            </div>
-          </div>`;
-      }
-      html += `</div>`;
-    }
-
-    el.innerHTML = html;
-  }
-
-  /* ---------- Recap ---------- */
-  function buildRecapHtml(recap, t, opts) {
-    const rankTxt = recap.finalRank ? ` · Final #${recap.finalRank}` : "";
-    const year = (opts && opts.year) || state.seasonYear || 2026;
-    const actions = (opts && opts.actions) ? opts.actions : "";
-    return `
-      <div class="recap-card">
-        <div class="eyebrow">${year} · End of season</div>
-        <div class="recap-title">
-          <img src="${t.logo}" alt="" width="48" height="48" onerror="this.style.visibility='hidden'" />
-          <div>
-            <h2>${escapeHtml(recap.name)} ${recap.record.w}–${recap.record.l}</h2>
-            <div class="sub">(${recap.confRecord.w}–${recap.confRecord.l} ${escapeHtml(t.conference)})${rankTxt}</div>
-          </div>
-        </div>
-        <p class="recap-bowl">${escapeHtml(recap.bowlResult)}</p>
-        ${recap.summary ? `<p class="recap-summary muted">${escapeHtml(recap.summary)}</p>` : ""}
-        ${(opts && opts.coinsHtml) ? opts.coinsHtml : ""}
-        ${actions}
-      </div>`;
-  }
-
-  function currentSeasonRecap() {
-    const ranked = CFBSim.computeTop25(
-      DATA.fbsTeamIds,
-      DATA.teams,
-      resultsList(),
-      activeSchedules(),
-      maxWeek() + 1
-    );
-    return CFBSim.seasonRecap(state.teamId, DATA.teams, resultsList(), ranked, state.postseason);
-  }
-
-  function renderRecap() {
-    const wrap = $("#recapCard");
-    const panel = $("#panel-recap");
-    if (state.phase !== "complete") {
-      wrap.hidden = true;
-      wrap.innerHTML = "";
-      if (panel) panel.innerHTML = '<div class="box-empty">Complete the postseason to see your end-of-season recap.</div>';
-      return;
-    }
-    const recap = currentSeasonRecap();
-    const t = team(state.teamId);
-    const payout = awardSeasonCoinsIfNeeded();
-    updateCoinUI();
-    let coinsHtml = "";
-    if (payout) {
-      const lines = (payout.lines || [])
-        .map((l) => `<div class="payout-line"><span>${escapeHtml(l.label)}${l.detail ? " · " + escapeHtml(l.detail) : ""}</span><span class="goal-amt">+${l.amount}</span></div>`)
-        .join("") || '<div class="muted small">No goal payouts this season.</div>';
-      coinsHtml = `<div class="recap-coins"><h3>Coins earned · ${payout.year}</h3>${lines}<div class="payout-total">Payout +${payout.total} · Balance ${state.coins}</div></div>`;
-    }
-    const actions = `<div class="recap-actions">
-        <button type="button" class="btn btn-primary" id="btnOpenShop">All-Time Shop</button>
-        <button type="button" class="btn btn-ghost" id="btnSubmitLeaderboard">Submit to All-Time Board</button>
-        <button type="button" class="btn btn-ghost" id="btnStartNextSeason">Start next season</button>
-        <span class="muted small">Shop between seasons · submit finished seasons to the public board</span>
-      </div>
-      <div id="submitLeaderboardForm" class="submit-lb-form" hidden></div>`;
-    const html = buildRecapHtml(recap, t, { actions, coinsHtml });
-    wrap.hidden = false;
-    wrap.innerHTML = html;
-    if (panel) panel.innerHTML = html;
-    $$("#btnStartNextSeason").forEach((btn) => {
-      btn.addEventListener("click", () => startNextSeason());
-    });
-    $$("#btnOpenShop").forEach((btn) => {
-      btn.addEventListener("click", () => openShop());
-    });
-    $$("#btnSubmitLeaderboard").forEach((btn) => {
-      btn.addEventListener("click", () => openSubmitLeaderboardForm());
-    });
-  }
-
-  /* ---------- History ---------- */
-  function renderHistory() {
-    const el = $("#historyPanel");
-    if (!el) return;
-    const rows = Array.isArray(state.history) ? state.history.slice() : [];
-    // Show in-progress? Only completed archives. Optionally preview current if complete.
-    if (state.phase === "complete" && state.teamId) {
-      // Preview current season as a soft row if not yet archived
-      // (archived only when starting next season)
-    }
-    if (!rows.length && state.phase !== "complete") {
-      el.innerHTML = '<div class="box-empty">Finish a season, then use <strong>Start next season</strong> to archive it here. Same rosters carry forward.</div>';
-      return;
-    }
-
-    let preview = "";
-    if (state.phase === "complete" && state.teamId) {
-      const recap = currentSeasonRecap();
-      const t = team(state.teamId);
-      preview = `
-        <div class="history-current">
-          <div class="eyebrow">Current season (not archived yet)</div>
-          <div class="history-row current">
-            <div class="hy">${state.seasonYear || 2026}</div>
-            <div class="ht">
-              <img src="${t.logo}" alt="" width="22" height="22" onerror="this.style.visibility='hidden'" />
-              ${escapeHtml(recap.name)}
-            </div>
-            <div class="hr">${recap.record.w}–${recap.record.l}</div>
-            <div class="hc">${recap.confRecord.w}–${recap.confRecord.l}</div>
-            <div class="hk">${recap.finalRank ? "#" + recap.finalRank : "—"}</div>
-            <div class="hb">${escapeHtml(recap.bowlResult)}</div>
-          </div>
-          <div class="recap-actions" style="margin-top:10px">
-            <button type="button" class="btn btn-primary" id="btnOpenShopHistory">All-Time Shop</button>
-            <button type="button" class="btn btn-ghost" id="btnStartNextSeasonHistory">Start next season</button>
-          </div>
-        </div>`;
-    }
-
-    const archived = rows.length
-      ? `<div class="history-list">
-          <div class="history-row head">
-            <div class="hy">Year</div>
-            <div class="ht">Team</div>
-            <div class="hr">Record</div>
-            <div class="hc">Conf</div>
-            <div class="hk">Rank</div>
-            <div class="hb">Bowl / CFP</div>
-          </div>
-          ${rows.slice().reverse().map((h) => {
-            const tm = team(h.teamId);
-            const logo = tm && tm.logo ? tm.logo : "";
-            const note = h.note ? `<div class="history-note muted small">${escapeHtml(h.note)}</div>` : "";
-            return `<div class="history-row">
-              <div class="hy">${h.year}</div>
-              <div class="ht">
-                ${logo ? `<img src="${logo}" alt="" width="22" height="22" onerror="this.style.visibility='hidden'" />` : ""}
-                <div>
-                  <div>${escapeHtml(h.teamName || (tm && (tm.shortName || tm.name)) || "Team")}</div>
-                  ${note}
-                </div>
-              </div>
-              <div class="hr">${escapeHtml(h.record || "—")}</div>
-              <div class="hc">${escapeHtml(h.confRecord || "—")}</div>
-              <div class="hk">${h.finalRank ? "#" + h.finalRank : "—"}</div>
-              <div class="hb">${escapeHtml(h.bowlResult || "—")}</div>
-            </div>`;
-          }).join("")}
-        </div>`
-      : '<p class="muted small" style="padding:8px 12px">No archived seasons yet — start the next season from Recap to save this one.</p>';
-
-    el.innerHTML = preview + archived;
-    const btn = $("#btnStartNextSeasonHistory");
-    if (btn) btn.addEventListener("click", () => startNextSeason());
-    const shopBtn = $("#btnOpenShopHistory");
-    if (shopBtn) shopBtn.addEventListener("click", () => openShop());
-  }
-
-  function archiveCurrentSeason() {
-    if (state.phase !== "complete" || !state.teamId) return null;
-    const recap = currentSeasonRecap();
-    const entry = {
-      year: state.seasonYear || 2026,
-      teamId: state.teamId,
-      teamName: recap.name,
-      record: recap.record.w + "–" + recap.record.l,
-      confRecord: recap.confRecord.w + "–" + recap.confRecord.l,
-      conference: recap.conference,
-      finalRank: recap.finalRank,
-      bowlResult: recap.bowlResult,
-      note: recap.summary,
+    const bowls = games.filter((g) => g.round === "bowl");
+    const myBowl = bowls.filter((g) => isUserGame(g));
+    const otherBowls = bowls.filter((g) => !isUserGame(g));
+    const bowlCard = (g) => {
+      const box = state.results[g.eventId];
+      const w = box ? CFBSim.winnerId(box) : null;
+      const line = (id, side) => {
+        const score = box ? (side === "home" ? box.homeScore : box.awayScore) : null;
+        return '<div class="bowl-line ' + (w && String(w) === String(id) ? "winner" : box ? "loser" : "") + '">' +
+          '<span class="team"><img src="' + esc(logoFor(id)) + '" alt="" />' + esc(teamName(id)) + "</span>" +
+          '<span class="sc">' + (score == null ? "" : score) + "</span></div>";
+      };
+      return '<div class="bowl-card"><div class="bowl-name">' + esc(g.bowl || g.label) + "</div>" +
+        line(g.homeId, "home") + line(g.awayId, "away") + "</div>";
     };
-    if (!Array.isArray(state.history)) state.history = [];
-    state.history.push(entry);
-    return entry;
+
+    $("#postseasonBody").innerHTML =
+      (champion
+        ? '<div class="recap"><div class="recap-head"><img src="' + esc(logoFor(champion)) + '" alt="" />' +
+          '<div><div class="recap-title">' + esc(teamFull(champion)) + "</div>" +
+          '<div class="recap-sub">' + esc(String(state.seasonYear)) + " national champion</div></div></div></div>"
+        : "") +
+      '<div class="section-head"><h2>CFP field</h2><span class="card-sub">Seeds 1–4 get byes</span></div>' +
+      '<div class="card"><div class="field-grid">' + fieldChips + "</div></div>" +
+      '<div class="section-head"><h2>Bracket</h2><span class="card-sub">' + esc(phaseTitle()) + "</span></div>" +
+      '<div class="bracket">' + cols + "</div>" +
+      (myBowl.length ? '<div class="section-head"><h2>Your bowl</h2></div><div class="bowl-grid">' + myBowl.map(bowlCard).join("") + "</div>" : "") +
+      '<div class="section-head"><h2>Bowls</h2><span class="card-sub">' + bowls.length + " games</span></div>" +
+      '<div class="bowl-grid">' + (otherBowls.length ? otherBowls.map(bowlCard).join("") : '<div class="empty">No bowl games yet.</div>') + "</div>" +
+      (pkg && pkg.bowlsLeftOut && pkg.bowlsLeftOut.length
+        ? '<p class="small muted">' + pkg.bowlsLeftOut.length + " bowl-eligible teams did not get a slot.</p>"
+        : "");
   }
 
-
-  /* ---------- All-Time Shop (between seasons + pre-season browse) ---------- */
-  function showShop() {
-    $("#view-picker").hidden = true;
-    $("#view-season").hidden = true;
-    if ($("#view-leaderboard")) $("#view-leaderboard").hidden = true;
-    $("#view-shop").hidden = false;
-    if ($("#topbarSeasonActions")) $("#topbarSeasonActions").hidden = shopReturn === "picker";
-    updateCoinUI();
+  /* ------------------------------------------------------------------ */
+  /* Box score modal                                                     */
+  /* ------------------------------------------------------------------ */
+  function openBoxModal(eventId) {
+    const box = state.results[eventId];
+    if (!box) return;
+    const home = team(box.homeId) || stubTeam(box.homeId, "Home");
+    const away = team(box.awayId) || stubTeam(box.awayId, "Away");
+    const hs = box.homeStats || {};
+    const as = box.awayStats || {};
+    const qh = hs.quarters || null;
+    const qa = as.quarters || null;
+    const qRows = qh && qa
+      ? "<tr><td>" + esc(away.abbreviation || away.shortName) + "</td>" +
+        qa.map((q) => "<td>" + q + "</td>").join("") +
+        (box.ot ? "<td>" + Math.max(0, box.awayScore - qa.reduce((a, b) => a + b, 0)) + "</td>" : "") +
+        "<td><b>" + box.awayScore + "</b></td></tr>" +
+        "<tr><td>" + esc(home.abbreviation || home.shortName) + "</td>" +
+        qh.map((q) => "<td>" + q + "</td>").join("") +
+        (box.ot ? "<td>" + Math.max(0, box.homeScore - qh.reduce((a, b) => a + b, 0)) + "</td>" : "") +
+        "<td><b>" + box.homeScore + "</b></td></tr>"
+      : "";
+    const statRow = (label, a, b) =>
+      '<tr><td class="num">' + a + '</td><td style="text-align:center">' + label + '</td><td class="num">' + b + "</td></tr>";
+    const leaders = (L) => {
+      if (!L) return "";
+      const p = L.passing || {};
+      const rush = (L.rushing || [])[0] || {};
+      const rec = (L.receiving || [])[0] || {};
+      return '<div class="leader-line"><strong>Pass</strong>' + esc(p.name || "—") + " " + (p.comp || 0) + "/" + (p.att || 0) + ", " + (p.yds || 0) + " yds, " + (p.td || 0) + " TD</div>" +
+        (rush.name ? '<div class="leader-line"><strong>Rush</strong>' + esc(rush.name) + " " + rush.att + " att, " + rush.yds + " yds, " + rush.td + " TD</div>" : "") +
+        (rec.name ? '<div class="leader-line"><strong>Rec</strong>' + esc(rec.name) + " " + rec.rec + " rec, " + rec.yds + " yds, " + rec.td + " TD</div>" : "");
+    };
+    $("#modalTitle").textContent = (box.bowl || box.label || "Week " + box.week) + (box.ot ? " · OT" : "");
+    $("#modalBody").innerHTML =
+      '<div class="scoreline">' +
+      '<div class="score-team"><img src="' + esc(away.logo || logoFor(box.awayId)) + '" alt="" />' +
+      '<span class="abbr">' + esc(away.abbreviation || away.shortName) + "</span>" +
+      '<span class="pts">' + box.awayScore + "</span></div>" +
+      '<div class="score-mid"><strong>FINAL' + (box.ot ? " · OT" : "") + "</strong>" + esc(box.neutralSite ? "Neutral site" : "") + "</div>" +
+      '<div class="score-team"><img src="' + esc(home.logo || logoFor(box.homeId)) + '" alt="" />' +
+      '<span class="abbr">' + esc(home.abbreviation || home.shortName) + "</span>" +
+      '<span class="pts">' + box.homeScore + "</span></div></div>" +
+      (qRows
+        ? '<table class="quarters"><thead><tr><th>Team</th><th>1</th><th>2</th><th>3</th><th>4</th>' + (box.ot ? "<th>OT</th>" : "") + "<th>T</th></tr></thead><tbody>" + qRows + "</tbody></table>"
+        : "") +
+      '<div class="box-cols"><div>' +
+      '<table class="box-table"><thead><tr><th class="num">' + esc(away.abbreviation || away.shortName) +
+      '</th><th></th><th class="num">' + esc(home.abbreviation || home.shortName) + "</th></tr></thead><tbody>" +
+      statRow("Total yards", as.totalYds, hs.totalYds) +
+      statRow("Passing", as.passYds, hs.passYds) +
+      statRow("Rushing", as.rushYds, hs.rushYds) +
+      statRow("First downs", as.firstDowns, hs.firstDowns) +
+      statRow("Turnovers", as.turnovers, hs.turnovers) +
+      statRow("3rd down", (as.thirdDownConv || 0) + "/" + (as.thirdDownAtt || 0), (hs.thirdDownConv || 0) + "/" + (hs.thirdDownAtt || 0)) +
+      statRow("Possession", esc(as.timeOfPoss || "—"), esc(hs.timeOfPoss || "—")) +
+      "</tbody></table></div>" +
+      '<div><div class="eyebrow">' + esc(away.shortName || away.name) + "</div>" + leaders(box.awayLeaders) +
+      '<div class="eyebrow mt-12">' + esc(home.shortName || home.name) + "</div>" + leaders(box.homeLeaders) + "</div></div>";
+    $("#modal").hidden = false;
   }
 
-  function configureShopChrome() {
-    const eyebrow = $("#shopEyebrow");
-    const blurb = $("#shopBlurb");
-    const back = $("#btnShopBack");
-    const go = $("#btnShopStartSeason");
-    const between = shopReturn === "recap";
-    const canBuy = canPurchaseInShop();
-    if (eyebrow) {
-      eyebrow.textContent = between
-        ? "Between seasons"
-        : (canBuy ? "Pre-season" : "Browse only");
+  /* ------------------------------------------------------------------ */
+  /* Team picker                                                         */
+  /* ------------------------------------------------------------------ */
+  function renderPicker() {
+    const q = ($("#teamSearch") && $("#teamSearch").value || "").trim().toLowerCase();
+    const conf = $("#confFilter") ? $("#confFilter").value : "";
+    const grid = $("#teamGrid");
+    if (!$("#confFilter").options.length || $("#confFilter").options.length === 1) {
+      const opts = ['<option value="">All conferences</option>'];
+      for (const c of DATA.conferences) opts.push('<option value="' + esc(c.id) + '">' + esc(c.name) + "</option>");
+      $("#confFilter").innerHTML = opts.join("");
+      if (conf) $("#confFilter").value = conf;
     }
-    if (blurb) {
-      if (between) {
-        blurb.textContent = "Spend coins on real historical greats. They join your depth chart as starters and give a soft rating boost.";
-      } else if (canBuy) {
-        blurb.textContent = "Browse and buy before you sim. Purchases join your depth chart when you pick a team (or right away if you already have).";
-      } else {
-        blurb.textContent = "Browsing the catalog mid-season. Purchases unlock again between seasons (or reset to pre-season). Owned players already on your depth chart stay active.";
-      }
-    }
-    if (back) {
-      back.textContent = between ? "Back to recap" : (shopReturn === "picker" ? "Back to team pick" : "Back to season");
-    }
-    if (go) {
-      go.hidden = !between;
-      go.textContent = "Start next season";
-    }
+    const list = fbsTeams()
+      .filter((t) => (!conf || String(t.conferenceId) === String(conf)))
+      .filter((t) => (!q || String(t.name).toLowerCase().includes(q) || String(t.shortName || "").toLowerCase().includes(q)))
+      .sort((a, b) => (a.apRank || 99) - (b.apRank || 99) || String(a.name).localeCompare(String(b.name)));
+    grid.innerHTML = list.map((t) =>
+      '<button type="button" class="team-card" data-team="' + esc(t.id) + '">' +
+      (t.apRank ? '<span class="rank-pill">#' + t.apRank + "</span>" : "") +
+      '<img src="' + esc(t.logo || logoFor(t.id)) + '" alt="" loading="lazy" />' +
+      '<span class="name">' + esc(t.shortName || t.name) + "</span>" +
+      '<span class="meta">' + esc(t.conference || "") + " · " + Math.round(t.overall || 0) + " OVR</span>" +
+      "</button>").join("");
   }
 
-  function refreshShopPanels() {
-    populateShopTeamFilter();
-    renderShopOwned();
+  /* ------------------------------------------------------------------ */
+  /* Shop                                                                */
+  /* ------------------------------------------------------------------ */
+  function shopUpgradeInfo(player) {
+    const bucket = CFBRosterEngine.depthBucket(player.p);
+    const roster = state.teamId ? rosterData.get(String(state.teamId)) : null;
+    if (!roster) return { bucket, delta: null };
+    const merged = CFBRosterEngine.applyOwnedPlayers(roster, ownedCatalogPlayers());
+    const starter = CFBRosterEngine.starterAt(merged, bucket);
+    const cur = starter && starter.ovr != null ? Number(starter.ovr) : null;
+    return { bucket, delta: cur == null ? null : Number(player.ovr) - cur, current: cur };
+  }
+
+  async function showShop() {
+    if (state.teamId && !rosterData.has(String(state.teamId))) await loadRoster(state.teamId);
+    if (!shopFilter.seen) {
+      // New shoppers should see players they can actually sign, not a wall of 99s.
+      shopFilter.seen = true;
+      shopFilter.afford = (state.coins || 0) < 900;
+    }
+    showView("shop");
+    $("#shopCoinBalance").textContent = String(state.coins || 0);
+    $("#shopEyebrow").textContent = state.phase === "complete" ? "Between seasons" : "All-Time Shop";
+    $("#shopMeta").textContent = state.teamId
+      ? state.ownedPlayerIds.length + " signed · purchases are permanent"
+      : "Pick a team to start signing players";
+    const posChips = ['<button type="button" class="chip' + (!shopFilter.pos ? " active" : "") + '" data-pos="">All</button>'];
+    for (const p of POS_ORDER) {
+      posChips.push('<button type="button" class="chip' + (shopFilter.pos === p ? " active" : "") + '" data-pos="' + p + '">' + p + "</button>");
+    }
+    posChips.push('<button type="button" class="chip' + (shopFilter.afford ? " active" : "") + '" data-afford="1">Can afford</button>');
+    $("#shopPosChips").innerHTML = posChips.join("");
+    if (!$("#shopTeamFilter").options.length || $("#shopTeamFilter").options.length === 1) {
+      const teams = Object.values(ALLTIME.teams || {}).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      $("#shopTeamFilter").innerHTML = '<option value="">All schools</option>' +
+        teams.map((t) => '<option value="' + esc(t.id) + '">' + esc(t.name) + "</option>").join("");
+    }
     renderShopGrid();
-    configureShopChrome();
-    showShop();
-  }
-
-  /** Between-season shop (after a completed year). */
-  function openShop() {
-    if (state.phase !== "complete" || !state.teamId) {
-      toast("Between-season shop opens after the year ends — use Browse All-Time Shop before you sim");
-      return;
-    }
-    shopReturn = "recap";
-    awardSeasonCoinsIfNeeded();
-    refreshShopPanels();
-  }
-
-  /** From team picker — browse (and optionally buy with starting coins) before picking. */
-  function openShopFromPicker() {
-    if (!$("#view-shop")) {
-      toast("Shop view missing — reload the page");
-      return;
-    }
-    shopReturn = "picker";
-    preferIowaShopFilter();
-    refreshShopPanels();
-    applyShopTeamFilterSelect();
-  }
-
-  /** Prefer Iowa filter when the user's school is Iowa (catalog school id 2294). */
-  function preferIowaShopFilter() {
-    if (!ALLTIME || shopFilter.teamId) return;
-    if (ALLTIME.teams && ALLTIME.teams["2294"] && !state.teamId) {
-      shopFilter.teamId = "2294";
-      return;
-    }
-    if (!state.teamId) return;
-    const t = team(state.teamId);
-    if (t && /iowa/i.test(t.name) && !/state/i.test(t.name)) shopFilter.teamId = "2294";
-  }
-
-  function applyShopTeamFilterSelect() {
-    const teamF = $("#shopTeamFilter");
-    if (teamF && shopFilter.teamId) teamF.value = shopFilter.teamId;
-    renderShopGrid();
-  }
-
-  /**
-   * From the main season screen (or topbar). Always opens the shop.
-   * Purchases remain gated by canPurchaseInShop(); mid-season is browse-only.
-   */
-  function openShopFromSeason() {
-    if (state.phase === "complete" && state.teamId) {
-      openShop();
-      return;
-    }
-    if (!$("#view-shop")) {
-      toast("Shop view missing — reload the page");
-      return;
-    }
-    shopReturn = "season";
-    preferIowaShopFilter();
-    refreshShopPanels();
-    applyShopTeamFilterSelect();
-  }
-
-  function closeShop() {
-    $("#view-shop").hidden = true;
-    if (shopReturn === "picker") {
-      showPicker();
-      updateCoinUI();
-      return;
-    }
-    showSeason();
-    if (shopReturn === "recap") switchTab("recap");
-    else switchTab("schedule");
-    updateCoinUI();
-  }
-
-  function closeShopToRecap() {
-    shopReturn = "recap";
-    closeShop();
-  }
-
-  function populateShopTeamFilter() {
-    const sel = $("#shopTeamFilter");
-    if (!sel || !ALLTIME) return;
-    const cur = sel.value;
-    const teams = Object.values(ALLTIME.teams || {}).slice().sort((a, b) => a.name.localeCompare(b.name));
-    sel.innerHTML = '<option value="">All teams</option>' + teams.map((t) =>
-      `<option value="${t.id}">${escapeHtml(t.name)} (${t.count})</option>`
-    ).join("");
-    if (cur) sel.value = cur;
-  }
-
-  function renderShopOwned() {
-    const el = $("#shopOwnedList");
-    if (!el) return;
-    const owned = ownedCatalogPlayers();
-    if (!owned.length) {
-      el.innerHTML = "None yet — buy players from the catalog.";
-      return;
-    }
-    el.innerHTML = owned
-      .slice()
-      .sort((a, b) => b.ovr - a.ovr)
-      .map((p) => {
-        const nm = escapeHtml(p.n || "");
-        const meta = escapeHtml(`${p.p || ""} · ${p.school || ""}`);
-        return `<div class="owned-item"><span class="owned-name" title="${nm} · ${meta}">${nm} <span class="owned-meta">${meta}</span></span><span class="ovr-pill ${p.ovr>=95?"elite":p.ovr>=88?"great":""}">${p.ovr}</span></div>`;
-      })
-      .join("");
-  }
-
-  function filteredShopPlayers() {
-    if (!ALLTIME || !ALLTIME.players) return [];
-    const q = (shopFilter.q || "").trim().toLowerCase();
-    let list = ALLTIME.players.slice();
-    if (shopFilter.teamId) list = list.filter((p) => String(p.schoolId) === String(shopFilter.teamId));
-    if (shopFilter.pos) list = list.filter((p) => CFBRosterEngine.depthBucket(p.p) === shopFilter.pos);
-    if (q) {
-      list = list.filter((p) =>
-        p.n.toLowerCase().includes(q) ||
-        (p.school || "").toLowerCase().includes(q) ||
-        (p.p || "").toLowerCase().includes(q)
-      );
-    }
-    const owned = new Set(state.ownedPlayerIds || []);
-    const sort = shopFilter.sort || "ovr";
-    list.sort((a, b) => {
-      if (sort === "cost") return b.cost - a.cost || b.ovr - a.ovr;
-      if (sort === "name") return a.n.localeCompare(b.n);
-      if (sort === "school") return a.school.localeCompare(b.school) || b.ovr - a.ovr;
-      return b.ovr - a.ovr || a.n.localeCompare(b.n);
-    });
-    // Prefer showing owned first lightly? No — keep sort, mark owned in card
-    return list;
   }
 
   function renderShopGrid() {
-    const el = $("#shopGrid");
-    const meta = $("#shopMeta");
-    if (!el) return;
-    if (!ALLTIME) {
-      el.innerHTML = '<div class="box-empty">All-time catalog failed to load.</div>';
-      return;
-    }
-    const owned = new Set(state.ownedPlayerIds || []);
-    const list = filteredShopPlayers();
-    if (meta) {
-      meta.textContent = `${list.length} players shown · ${ALLTIME.playerCount} in catalog · ${owned.size} owned · balance ${state.coins}`;
-    }
-    const MAX = 120;
-    const slice = list.slice(0, MAX);
-    if (!slice.length) {
-      el.innerHTML = '<div class="box-empty">No players match these filters.</div>';
-      return;
-    }
-    const purchaseOk = canPurchaseInShop();
-    el.innerHTML = slice.map((p) => {
-      const isOwned = owned.has(p.id);
-      const canBuy = purchaseOk && !isOwned && state.coins >= p.cost;
-      const ovrClass = p.ovr >= 95 ? "elite" : p.ovr >= 88 ? "great" : "";
-      let btn;
-      if (isOwned) {
-        btn = `<button type="button" class="btn btn-ghost btn-buy" disabled>Owned</button>`;
-      } else if (!purchaseOk) {
-        btn = `<button type="button" class="btn btn-ghost btn-buy" disabled title="Purchases unlock pre-season or between seasons">Browse only</button>`;
-      } else {
-        btn = `<button type="button" class="btn btn-primary btn-buy" data-buy="${p.id}" ${canBuy ? "" : "disabled"}>${canBuy ? "Buy" : "Need coins"}</button>`;
-      }
-      return `<div class="shop-card-player ${isOwned ? "owned" : ""}">
-        <div class="sp-top">
-          <div>
-            <div class="sp-name">${escapeHtml(p.n)}</div>
-            <div class="sp-meta">${escapeHtml(p.p)} · ${escapeHtml(p.school)}</div>
-          </div>
-          <span class="ovr-pill ${ovrClass}">${p.ovr}</span>
-        </div>
-        <div class="sp-actions">
-          <span class="shop-cost">${p.cost} coins</span>
-          ${btn}
-        </div>
-      </div>`;
-    }).join("") + (list.length > MAX ? `<div class="muted small" style="grid-column:1/-1;padding:8px">Showing ${MAX} of ${list.length} — refine filters to narrow.</div>` : "");
-
-    el.querySelectorAll("[data-buy]").forEach((btn) => {
-      btn.addEventListener("click", () => purchasePlayer(btn.getAttribute("data-buy")));
-    });
-  }
-
-  function purchasePlayer(playerId) {
-    if (!canPurchaseInShop()) {
-      toast("Purchases only pre-season or between seasons");
-      return;
-    }
     if (!ALLTIME) return;
-    const player = ALLTIME.players.find((p) => p.id === playerId);
-    if (!player) return;
-    if ((state.ownedPlayerIds || []).includes(playerId)) {
-      toast("Already owned");
-      return;
-    }
-    if ((state.coins || 0) < player.cost) {
-      toast("Not enough coins");
-      return;
-    }
-    state.coins -= player.cost;
-    state.ownedPlayerIds = (state.ownedPlayerIds || []).concat([playerId]);
-    // Invalidate cached effective roster by clearing nothing — effectiveRoster rebuilds from base+owned
-    save();
-    updateCoinUI();
-    renderShopOwned();
-    renderShopGrid();
-    toast(`Signed ${player.n} (${player.ovr} OVR) · #1 ${CFBRosterEngine.depthBucket(player.p)}`);
-  }
-
-  function startNextSeason() {
-    if (state.phase !== "complete" || !state.teamId) return;
-    const archived = archiveCurrentSeason();
-    const nextYear = (state.seasonYear || 2026) + 1;
-    const id = state.teamId;
-    state.seasonYear = nextYear;
-    state.currentWeek = 1;
-    state.results = {};
-    state.seasonSeed = (Date.now() % 1e9) ^ CFBSim.hashSeed(id + "|" + nextYear);
-    state.phase = "regular";
-    state.postseason = null;
-    state.nonConfOverrides = {};
-    state.generatedSchedule = null; // force fresh slate for the new year
-    if (nextYear > 2026) ensureGeneratedSchedule();
-    const sel = $("#depthTeamSelect");
-    if (sel) sel.innerHTML = "";
-    save();
-    if ($("#view-shop")) $("#view-shop").hidden = true;
-    showSeason();
-    switchTab("schedule");
-    updateCoinUI();
-    toast(
-      archived
-        ? `${archived.year} archived · ${nextYear} schedule generated`
-        : `${nextYear} season started`
-    );
-  }
-
-  /* ---------- Simulation ---------- */
-  function stubTeam(id, label) {
-    return {
-      id,
-      name: label,
-      abbreviation: "UNK",
-      offense: 52,
-      defense: 52,
-      overall: 52,
-      logo: `https://a.espncdn.com/i/teamlogos/ncaa/500/${id}.png`,
-    };
-  }
-
-  async function simGame(g, weekLabel) {
-    const home = effectiveTeam(g.homeId) || stubTeam(g.homeId, "Home");
-    const away = effectiveTeam(g.awayId) || stubTeam(g.awayId, "Away");
-    await loadRosters([g.homeId, g.awayId]);
-    const homeRoster =
-      String(g.homeId) === String(state.teamId)
-        ? await effectiveRoster(g.homeId)
-        : rosterCache[g.homeId] || null;
-    const awayRoster =
-      String(g.awayId) === String(state.teamId)
-        ? await effectiveRoster(g.awayId)
-        : rosterCache[g.awayId] || null;
-    return CFBSim.simulateGame(home, away, {
-      eventId: g.eventId,
-      week: weekLabel != null ? weekLabel : g.week,
-      neutralSite: g.neutralSite,
-      seasonSeed: state.seasonSeed,
-      homeRoster,
-      awayRoster,
-      label: g.label || null,
-      bowl: g.bowl || null,
-      round: g.round || null,
+    const q = ($("#shopSearch") && $("#shopSearch").value || "").trim().toLowerCase();
+    const teamId = $("#shopTeamFilter") ? $("#shopTeamFilter").value : "";
+    const sort = $("#shopSort") ? $("#shopSort").value : "ovr";
+    const owned = new Set((state.ownedPlayerIds || []).map(String));
+    const coins = state.coins || 0;
+    let list = ALLTIME.players.filter((p) => {
+      if (shopFilter.pos && CFBRosterEngine.depthBucket(p.p) !== shopFilter.pos) return false;
+      if (teamId && String(p.schoolId) !== String(teamId)) return false;
+      if (q && !String(p.n).toLowerCase().includes(q)) return false;
+      return true;
     });
-  }
-
-  async function simNextWeek() {
-    if (state.phase === "complete") {
-      openShop();
-      return;
-    }
-
-    if (state.phase === "regular") {
-      if (state.currentWeek > maxWeek()) {
-        await beginPostseason();
-        return;
-      }
-      await simRegularWeek(state.currentWeek);
-      return;
-    }
-
-    await simPostseasonStep(false);
-  }
-
-  async function simRegularWeek(week) {
-    const games = activeGames().filter((g) => g.week === week);
-    let userBox = null;
-    let count = 0;
-
-    // Prefetch rosters for every FBS side this week (season stats + box names)
-    const weekIds = [];
-    for (const g of games) {
-      weekIds.push(g.homeId, g.awayId);
-    }
-    await loadRosters(weekIds);
-
-    for (const g of games) {
-      if (state.results[g.eventId]) continue;
-      const box = await simGame(g, week);
-      state.results[g.eventId] = box;
-      count++;
-      if (g.homeId === state.teamId || g.awayId === state.teamId) userBox = box;
-    }
-
-    state.currentWeek = week + 1;
-    while (state.currentWeek <= maxWeek() && !activeGames().some((g) => g.week === state.currentWeek)) {
-      state.currentWeek++;
-    }
-
-    save();
-    renderSeason();
-
-    if (userBox) {
-      switchTab("box");
-      toast(`Week ${week} done · ${count} games simmed`);
-    } else {
-      const bye = !(activeSchedules()[state.teamId] || []).some((g) => g.week === week);
-      switchTab(bye ? "standings" : "schedule");
-      toast(bye ? `Week ${week}: bye · ${count} FBS games simmed` : `Week ${week} · ${count} games`);
-    }
-
-    if (state.currentWeek > maxWeek()) {
-      toast("Regular season complete — start postseason when ready");
-    }
-  }
-
-  function determineConferenceChamps(ccResults) {
-    const champs = {};
-    // Start from standings leaders, then override with CC winners
-    for (const conf of DATA.conferences) {
-      if (conf.id === "18") continue;
-      const standings = CFBSim.conferenceStandings(conf.id, DATA.fbsTeamIds, DATA.teams, resultsList());
-      if (standings.length) champs[conf.id] = standings[0].team.id;
-    }
-    for (const g of ccResults) {
-      const confId = String(g.eventId).replace("cc-", "");
-      champs[confId] = CFBSim.winnerId(g);
-    }
-    return champs;
-  }
-
-  async function beginPostseason() {
-    // Build & sim readiness for conf championships
-    const ccGames = CFBSim.buildConferenceChampionships(
-      DATA.fbsTeamIds,
-      DATA.teams,
-      resultsList(),
-      DATA.conferences
-    );
-    state.postseason = {
-      games: ccGames.slice(),
-      field: null,
-      pkg: null,
-    };
-    state.phase = "conf-champ";
-    save();
-    renderSeason();
-    switchTab("postseason");
-    toast("Postseason ready · Conference Championships");
-  }
-
-  async function afterConfChamps() {
-    const ccResults = resultsList().filter((g) => g.round === "conf-champ");
-    const champs = determineConferenceChamps(ccResults);
-    const ranked = CFBSim.computeTop25(
-      DATA.fbsTeamIds,
-      DATA.teams,
-      resultsList(),
-      activeSchedules(),
-      maxWeek() + 1
-    );
-    const pkg = CFBSim.buildPostseason(
-      ranked,
-      DATA.teams,
-      champs,
-      DATA.postseasonMeta,
-      resultsList()
-    );
-    state.postseason.pkg = pkg;
-    state.postseason.field = pkg.field;
-    state.postseason.conferenceChamps = champs;
-    // Add first round + bowls to games list (quarters built later)
-    state.postseason.games = state.postseason.games
-      .concat(pkg.firstRound)
-      .concat(pkg.bowls);
-    state.phase = "cfp-first";
-    save();
-  }
-
-  async function afterFirstRound() {
-    // Build quarters from first-round results; bowls can sim in parallel phase
-    const pkg = state.postseason.pkg;
-    const seedMap = {};
-    pkg.field.forEach((f) => { seedMap[f.seed] = f.teamId; });
-    const resultsById = state.results;
-    const quarters = CFBSim.buildQuarterfinals(pkg, resultsById, seedMap);
-    // Remove any stale quarter games
-    state.postseason.games = state.postseason.games.filter((g) => g.round !== "cfp-quarters");
-    state.postseason.games = state.postseason.games.concat(quarters);
-    // Bowls may still be pending — if bowls not done, go to bowls; else quarters
-    const bowlsPending = (state.postseason.games || []).some(
-      (g) => g.round === "bowl" && !state.results[g.eventId]
-    );
-    state.phase = bowlsPending ? "bowls" : "cfp-quarters";
-    save();
-  }
-
-  async function afterBowls() {
-    state.phase = "cfp-quarters";
-    save();
-  }
-
-  async function afterQuarters() {
-    const pkg = state.postseason.pkg;
-    const qfResults = {};
-    for (const g of state.postseason.games.filter((x) => x.round === "cfp-quarters")) {
-      if (state.results[g.eventId]) qfResults[g.eventId] = state.results[g.eventId];
-    }
-    const semis = CFBSim.buildSemifinals(qfResults, pkg);
-    state.postseason.games = state.postseason.games.filter((g) => g.round !== "cfp-semis");
-    state.postseason.games = state.postseason.games.concat(semis);
-    state.phase = "cfp-semis";
-    save();
-  }
-
-  async function afterSemis() {
-    const pkg = state.postseason.pkg;
-    const sfResults = {};
-    for (const g of state.postseason.games.filter((x) => x.round === "cfp-semis")) {
-      if (state.results[g.eventId]) sfResults[g.eventId] = state.results[g.eventId];
-    }
-    const champ = CFBSim.buildChampionship(sfResults, pkg);
-    state.postseason.games = state.postseason.games.filter((g) => g.round !== "cfp-championship");
-    state.postseason.games.push(champ);
-    state.phase = "cfp-championship";
-    save();
-  }
-
-  async function simPostseasonStep(allRemaining) {
-    const roundOf = (phase) => {
-      if (phase === "conf-champ") return "conf-champ";
-      if (phase === "cfp-first") return "cfp-first";
-      if (phase === "bowls") return "bowl";
-      if (phase === "cfp-quarters") return "cfp-quarters";
-      if (phase === "cfp-semis") return "cfp-semis";
-      if (phase === "cfp-championship") return "cfp-championship";
-      return null;
-    };
-
-    do {
-      const round = roundOf(state.phase);
-      if (!round) break;
-
-      // Ensure games exist for this phase
-      if (state.phase === "cfp-first" && !(state.postseason.field)) {
-        // Should have been built after conf champs
-      }
-
-      const games = (state.postseason.games || []).filter(
-        (g) => g.round === round && !state.results[g.eventId] && g.homeId && g.awayId
+    list = list.map((p) => {
+      const info = shopUpgradeInfo(p);
+      return { p, cost: CFBRosterEngine.costForOvr(p.ovr), info, owned: owned.has(String(p.id)) };
+    });
+    if (shopFilter.afford) list = list.filter((row) => row.cost <= coins);
+    if (sort === "cost") list.sort((a, b) => a.cost - b.cost);
+    else if (sort === "name") list.sort((a, b) => String(a.p.n).localeCompare(String(b.p.n)));
+    else if (sort === "upgrade") list.sort((a, b) => (b.info.delta || -99) - (a.info.delta || -99) || b.p.ovr - a.p.ovr);
+    else list.sort((a, b) => b.p.ovr - a.p.ovr || a.cost - b.cost);
+    const total = list.length;
+    const shown = list.slice(0, shopFilter.limit);
+    $("#shopMeta").textContent = state.teamId
+      ? state.ownedPlayerIds.length + " signed · " +
+        (total > shown.length ? shown.length + " of " + total + " players" : total + " players") +
+        " · purchases are permanent"
+      : "Pick a team to start signing players";
+    list = shown;
+    $("#shopGrid").innerHTML = list.map(({ p, cost, info, owned: isOwned }) => {
+      const cls = isOwned ? " is-owned" : info.delta > 0 ? " is-upgrade" : "";
+      const ovrCls = p.ovr >= 95 ? " elite" : p.ovr >= 88 ? " great" : "";
+      return (
+        '<div class="shop-card' + cls + '">' +
+        '<div class="shop-top-line"><div><div class="shop-name">' + esc(p.n) + "</div>" +
+        '<div class="shop-meta">' + esc(p.p) + " · " + esc(p.school) + "</div></div>" +
+        '<span class="ovr-pill' + ovrCls + '">' + p.ovr + "</span></div>" +
+        '<div class="shop-bottom">' +
+        '<div><div class="shop-cost">' + cost + " coins</div>" +
+        (info.delta > 0
+          ? '<div class="shop-upgrade">+' + info.delta + " OVR vs starter</div>"
+          : isOwned ? '<div class="small muted">Signed</div>' : '<div class="small muted">No upgrade</div>') +
+        "</div>" +
+        (isOwned
+          ? '<span class="tag tag--at">Owned</span>'
+          : '<button type="button" class="btn btn-sm ' + (coins >= cost ? "btn-primary" : "") + '" data-buy="' + esc(p.id) + '"' + (coins >= cost ? "" : " disabled") + ">" +
+            (coins >= cost ? "Sign" : "Need " + (cost - coins)) + "</button>") +
+        "</div></div>"
       );
-
-      // Prefetch rosters for all games in this round (season stats)
-      const ids = [];
-      for (const g of games) ids.push(g.homeId, g.awayId);
-      await loadRosters(ids);
-
-      let userBox = null;
-      let count = 0;
-      for (const g of games) {
-        const box = await simGame(g, g.week);
-        state.results[g.eventId] = box;
-        count++;
-        if (g.homeId === state.teamId || g.awayId === state.teamId) userBox = box;
-      }
-
-      // Advance phase
-      if (state.phase === "conf-champ") {
-        await afterConfChamps();
-        toast(`Conference championships · ${count} games`);
-      } else if (state.phase === "cfp-first") {
-        await afterFirstRound();
-        toast(`CFP first round · ${count} games`);
-      } else if (state.phase === "bowls") {
-        await afterBowls();
-        toast(`Bowl games · ${count} games`);
-      } else if (state.phase === "cfp-quarters") {
-        await afterQuarters();
-        toast(`Quarterfinals · ${count} games`);
-      } else if (state.phase === "cfp-semis") {
-        await afterSemis();
-        toast(`Semifinals · ${count} games`);
-      } else if (state.phase === "cfp-championship") {
-        state.phase = "complete";
-        save();
-        toast("National champion crowned");
-      }
-
-      save();
-      renderSeason();
-      if (userBox) switchTab("box");
-      else switchTab(state.phase === "complete" ? "recap" : "postseason");
-
-      if (!allRemaining || state.phase === "complete") break;
-    } while (state.phase !== "complete");
-
-    if (state.phase === "complete") {
-      switchTab("recap");
-      renderRecap();
+    }).join("") || '<div class="empty">No players match that filter.</div>';
+    if (total > list.length) {
+      $("#shopGrid").innerHTML += '<div class="shop-more"><button type="button" class="btn" data-act="shop-more">Show ' +
+        Math.min(60, total - list.length) + " more (" + (total - list.length) + " left)</button></div>";
     }
   }
 
-  function pickTeam(id) {
-    const keepHistory = Array.isArray(state.history) ? state.history : [];
-    const keepYear = state.seasonYear || 2026;
-    const keepCoins = typeof state.coins === "number" ? state.coins : CFBEconomy.STARTING_COINS;
-    const keepOwned = Array.isArray(state.ownedPlayerIds) ? state.ownedPlayerIds : [];
-    const keepClaimed = state.claimedGoals && typeof state.claimedGoals === "object" ? state.claimedGoals : {};
-    const keepPayout = state.lastSeasonPayout || null;
-    state.teamId = id;
-    state.seasonYear = keepYear;
-    state.history = keepHistory;
-    state.coins = keepCoins;
-    state.ownedPlayerIds = keepOwned;
-    state.claimedGoals = keepClaimed;
-    state.lastSeasonPayout = keepPayout;
-    state.currentWeek = 1;
-    state.results = {};
-    state.seasonSeed = (Date.now() % 1e9) ^ CFBSim.hashSeed(id + "|" + keepYear);
-    state.phase = "regular";
-    state.postseason = null;
-    state.nonConfOverrides = {};
-    // reset depth select
-    const sel = $("#depthTeamSelect");
-    if (sel) sel.innerHTML = "";
+  async function buyPlayer(id) {
+    if (!ALLTIME) return;
+    if (!state.teamId) { toast("Pick a team before signing players"); return; }
+    const p = ALLTIME.players.find((x) => String(x.id) === String(id));
+    if (!p) return;
+    if ((state.ownedPlayerIds || []).map(String).includes(String(id))) { toast("Already signed"); return; }
+    const cost = CFBRosterEngine.costForOvr(p.ovr);
+    if ((state.coins || 0) < cost) { toast("Not enough coins — " + cost + " needed"); return; }
+    const info = shopUpgradeInfo(p);
+    state.coins -= cost;
+    state.ownedPlayerIds = (state.ownedPlayerIds || []).concat([String(id)]);
+    boostCache = { key: null, boost: null };
     save();
-    loadRoster(id); // warm cache
-    showSeason();
-    switchTab("schedule");
-    updateCoinUI();
-    toast(keepYear + " season · " + team(id).shortName);
+    await computeBoost();
+    $("#shopCoinBalance").textContent = String(state.coins || 0);
+    $("#shopMeta").textContent = state.ownedPlayerIds.length + " signed · purchases are permanent";
+    renderShopGrid();
+    renderTopbar();
+    toast("Signed " + p.n + " (" + p.ovr + " OVR)" + (info.delta > 0 ? " · new starter at " + info.bucket : ""));
   }
 
-  function resetSeason() {
-    if (!state.teamId) return;
-    if (!confirm("Reset this season? Simmed results clear; History stays.")) return;
-    const id = state.teamId;
-    state.currentWeek = 1;
-    state.results = {};
-    state.seasonSeed = (Date.now() % 1e9) ^ CFBSim.hashSeed(id + "|reset|" + (state.seasonYear || 2026));
-    state.phase = "regular";
-    state.postseason = null;
-    state.nonConfOverrides = {};
-    const sel = $("#depthTeamSelect");
-    if (sel) sel.innerHTML = "";
-    save();
-    renderSeason();
-    switchTab("schedule");
-    toast("Season reset · history kept");
-  }
-
-  /** Remove season save keys. Keeps the public Hall-of-Fame local cache (never resets with Full Reset). */
-  function wipePersistedKeys() {
-    try {
-      const hofKey = (typeof CFBLeaderboard !== "undefined" && CFBLeaderboard.HOF_KEY) || "cfb-sim-hof-v1";
-      localStorage.removeItem(STORAGE_KEY);
-      LEGACY_KEYS.forEach((k) => localStorage.removeItem(k));
-      const extra = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k && k.indexOf("cfb-sim") === 0 && k !== hofKey) extra.push(k);
+  /* ------------------------------------------------------------------ */
+  /* Leaderboard                                                         */
+  /* ------------------------------------------------------------------ */
+  async function showBoard() {
+    showView("leaderboard");
+    const mount = $("#leaderboardMount");
+    mount.innerHTML = '<div class="lb-shell"><div class="empty">Loading the board…</div></div>';
+    if (!boardCache.loaded) {
+      try {
+        const board = await CFBLeaderboard.fetchPublicBoard();
+        boardCache.entries = board.entries || [];
+        boardCache.updatedAt = board.updatedAt;
+      } catch (e) {
+        boardCache.entries = [];
       }
-      extra.forEach((k) => localStorage.removeItem(k));
-    } catch (_) { /* ignore quota / private mode */ }
-  }
-
-  /** Full wipe: history, coins, shop buys, current season — back to team pick. */
-  function fullReset() {
-    if (!confirm("Full reset?\n\nThis clears history, coins, shop buys, and all progress. This cannot be undone.")) {
-      return;
+      boardCache.loaded = true;
     }
-    wipePersistedKeys();
-    state = createFreshState();
-    shopFilter = { q: "", teamId: "", pos: "", sort: "ovr" };
-    const sel = $("#depthTeamSelect");
-    if (sel) sel.innerHTML = "";
-    const search = $("#teamSearch");
-    if (search) search.value = "";
-    const conf = $("#confFilter");
-    if (conf) conf.value = "";
-    if ($("#view-shop")) $("#view-shop").hidden = true;
-    if ($("#view-leaderboard")) $("#view-leaderboard").hidden = true;
-    // Do not save() here — empty start has no team; first pick will auto-save again.
-    renderPicker();
-    showPicker();
-    updateCoinUI();
-    toast("Full reset · pick a team to start fresh");
+    renderBoard();
   }
 
-  function switchTab(name) {
-    const tabs = ["schedule", "box", "standings", "top25", "stats", "depth", "postseason", "recap", "history", "leaderboard"];
-    $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-    tabs.forEach((p) => {
-      const el = $("#panel-" + p);
-      if (el) el.hidden = p !== name;
-    });
-    if (name === "depth") renderDepth();
-    if (name === "stats") renderSeasonStats();
-    if (name === "postseason") renderPostseason();
-    if (name === "recap") renderRecap();
-    if (name === "history") renderHistory();
-    if (name === "leaderboard") renderLeaderboardInto($("#leaderboardMountSeason"), { embedded: true });
-  }
-
-
-  /* ---------- All-Time Leaderboard ---------- */
-  function hideOtherViewsForLeaderboard() {
-    $("#view-picker").hidden = true;
-    $("#view-season").hidden = true;
-    if ($("#view-shop")) $("#view-shop").hidden = true;
-    if ($("#view-leaderboard")) $("#view-leaderboard").hidden = false;
-    if ($("#topbarSeasonActions")) $("#topbarSeasonActions").hidden = true;
-  }
-
-  function openLeaderboard(from) {
-    leaderboardReturn = from || (state.teamId ? "season" : "picker");
-    if (leaderboardReturn === "season" && state.teamId) {
-      // Prefer in-season tab when already in a season
-      showSeason();
-      switchTab("leaderboard");
-      return;
+  function renderBoard() {
+    const merged = CFBLeaderboard.mergeBoards(boardCache.entries, CFBLeaderboard.loadLocalHof());
+    const sorted = CFBLeaderboard.sortEntries(merged, boardCache.sort);
+    const selected = sorted.find((e) => e.id === boardCache.selectedId) || sorted[0] || null;
+    boardCache.selectedId = selected ? selected.id : null;
+    const list = sorted.slice(0, 60).map((e, i) => {
+      const rec = e.record || {};
+      return (
+        '<button type="button" class="lb-row' + (selected && selected.id === e.id ? " active" : "") + '" data-entry="' + esc(e.id) + '">' +
+        '<span class="lb-rank">' + (i + 1) + "</span>" +
+        '<span class="lb-team"><img src="' + esc(e.logo || logoFor(e.teamId)) + '" alt="" />' +
+        "<span><strong>" + esc(e.teamName || teamName(e.teamId)) + "</strong>" +
+        "<span>" + esc(e.year || "") + (e.coachName ? " · " + esc(e.coachName) : "") + "</span></span></span>" +
+        '<span class="lb-rec">' + esc(recStr(rec.w || 0, rec.l || 0)) + (e.finalRank ? " · #" + e.finalRank : "") + "</span>" +
+        '<span class="lb-score">' + (e.score || 0) + "</span></button>"
+      );
+    }).join("");
+    $("#leaderboardMount").innerHTML =
+      '<div class="lb-shell"><div class="lb-toolbar">' +
+      '<select id="lbSort"><option value="score">Greatest seasons</option><option value="wins">Most wins</option>' +
+      '<option value="rank">Best finish</option><option value="year">Newest</option><option value="ovr">Best roster</option></select>' +
+      '<span class="small muted">' + sorted.length + " seasons · " + (boardCache.updatedAt ? "updated " + esc(fmtDate(boardCache.updatedAt)) : "local + public") + "</span></div>" +
+      '<div class="lb-layout"><div class="lb-list">' + (list || '<div class="empty">No seasons submitted yet. Finish a season and be first.</div>') + "</div>" +
+      '<div class="lb-detail">' + boardDetailHtml(selected) + "</div></div></div>";
+    const sel = $("#lbSort");
+    if (sel) {
+      sel.value = boardCache.sort;
+      sel.addEventListener("change", () => { boardCache.sort = sel.value; renderBoard(); });
     }
-    hideOtherViewsForLeaderboard();
-    renderLeaderboardInto($("#leaderboardMount"), { embedded: false });
+    $$("[data-entry]").forEach((el) => el.addEventListener("click", () => {
+      boardCache.selectedId = el.dataset.entry;
+      renderBoard();
+    }));
   }
 
-  function closeLeaderboard() {
-    if ($("#view-leaderboard")) $("#view-leaderboard").hidden = true;
-    if (leaderboardReturn === "season" && state.teamId) {
-      showSeason();
-      switchTab("schedule");
-      return;
-    }
-    showPicker();
-    updateCoinUI();
-  }
-
-  function starterSnapshot(roster) {
-    if (!roster || !roster.depth || !roster.players) return [];
-    const order = ["QB", "RB", "WR", "TE", "OL", "DL", "LB", "DB", "K", "P"];
-    const out = [];
-    const seen = new Set();
-    for (const pos of order) {
-      const idxs = roster.depth[pos] || [];
-      const take = pos === "WR" || pos === "OL" || pos === "DL" || pos === "DB" ? 3 : pos === "LB" || pos === "RB" ? 2 : 1;
-      for (let i = 0; i < idxs.length && i < take; i++) {
-        const p = roster.players[idxs[i]];
-        if (!p) continue;
-        const key = (p.catalogId || p.n || "") + "|" + pos;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
-          name: p.n || "Player",
-          pos: pos,
-          ovr: p.ovr != null ? Number(p.ovr) : null,
-          src: p.src || "roster",
-          catalogId: p.catalogId || null,
-        });
-      }
-    }
-    return out.slice(0, 28);
-  }
-
-  function scheduleSnapshot() {
-    const teamId = state.teamId;
-    const rows = [];
-    const sched = (activeSchedules()[teamId] || []).slice().sort((a, b) => a.week - b.week || String(a.date || "").localeCompare(String(b.date || "")));
-    for (const g of sched) {
-      const res = state.results[g.eventId];
-      const oppId = g.opponentId;
-      const opp = team(oppId);
-      let result = null;
-      let score = null;
-      if (res) {
-        const mine = res.homeId === teamId ? res.homeScore : res.awayScore;
-        const theirs = res.homeId === teamId ? res.awayScore : res.homeScore;
-        result = mine > theirs ? "W" : mine < theirs ? "L" : "T";
-        score = mine + "-" + theirs;
-      }
-      rows.push({
-        week: g.week,
-        label: "Wk " + g.week,
-        oppId: oppId || null,
-        opp: opp ? (opp.shortName || opp.name) : (g.opponentName || "TBD"),
-        home: g.homeAway !== "away",
-        result,
-        score,
-      });
-    }
-    // Postseason games involving user
-    const ps = resultsList()
-      .filter((g) => (g.homeId === teamId || g.awayId === teamId) && (g.round || g.bowl))
-      .sort((a, b) => String(a.week || "").localeCompare(String(b.week || "")));
-    for (const g of ps) {
-      const oppId = g.homeId === teamId ? g.awayId : g.homeId;
-      const opp = team(oppId);
-      const mine = g.homeId === teamId ? g.homeScore : g.awayScore;
-      const theirs = g.homeId === teamId ? g.awayScore : g.homeScore;
-      rows.push({
-        week: g.week || "PS",
-        label: g.bowl || g.label || g.round || "Postseason",
-        oppId: oppId || null,
-        opp: opp ? (opp.shortName || opp.name) : "TBD",
-        home: g.homeId === teamId,
-        result: mine > theirs ? "W" : mine < theirs ? "L" : "T",
-        score: mine + "-" + theirs,
-      });
-    }
-    return rows.slice(0, 24);
+  function boardDetailHtml(e) {
+    if (!e) return '<div class="empty">Select a season.</div>';
+    const rec = e.record || {};
+    const conf = e.confRecord || {};
+    const sched = (e.schedule || []).slice(0, 16).map((g) =>
+      '<div class="lb-sched-row"><span class="muted">' + esc(g.label || g.week) + "</span>" +
+      "<span>" + (g.home === false ? "at " : "vs ") + esc(g.opp || "TBD") + "</span>" +
+      '<span class="' + (g.result === "W" ? "win" : g.result === "L" ? "loss" : "muted") + '">' +
+      esc((g.result || "") + " " + (g.score || "")) + "</span></div>").join("");
+    const buys = (e.shopBuys || []).slice(0, 12).map((p) =>
+      '<span class="tag">' + esc(p.name) + " · " + esc(p.pos) + " " + (p.ovr || "") + "</span>").join(" ");
+    return (
+      "<h3>" + esc(e.teamName || teamName(e.teamId)) + " " + esc(e.year || "") + "</h3>" +
+      '<div class="small muted">' + esc(recStr(rec.w || 0, rec.l || 0)) + " · " + esc(conf.w != null ? conf.w + "–" + conf.l : "—") + " conf · " + esc(e.conference || "") + "</div>" +
+      '<div class="row wrap mt-8"><span class="tag tag--gold">' + (e.score || 0) + " score</span>" +
+      (e.finalRank ? '<span class="tag">Final #' + e.finalRank + "</span>" : "") +
+      (e.teamOvr ? '<span class="tag">' + e.teamOvr + " OVR</span>" : "") +
+      (e.coachName ? '<span class="tag">' + esc(e.coachName) + "</span>" : "") + "</div>" +
+      '<p class="mt-8">' + esc(e.bowlResult || "—") + "</p>" +
+      (e.summary ? '<p class="small muted">' + esc(e.summary) + "</p>" : "") +
+      (buys ? '<h4>Shop players</h4><div class="row wrap">' + buys + "</div>" : "") +
+      (sched ? "<h4>Season</h4>" + sched : "") +
+      (e.source === "local" ? '<p class="small muted mt-8">Saved on this device · publish from the recap to join the public board.</p>' : "")
+    );
   }
 
   async function buildLeaderboardEntry(coachName) {
-    if (state.phase !== "complete" || !state.teamId) {
-      throw new Error("Finish the postseason before submitting");
-    }
+    if (state.phase !== "complete" || !state.teamId) throw new Error("Finish the season first");
     const recap = currentSeasonRecap();
-    const t = effectiveTeam(state.teamId) || team(state.teamId);
+    const t = (await effectiveTeam(state.teamId)) || team(state.teamId);
     const roster = await effectiveRoster(state.teamId);
     const shopBuys = ownedCatalogPlayers().map((p) => ({
-      id: p.id,
-      name: p.n || p.name,
-      pos: p.p || p.pos,
-      ovr: p.ovr != null ? Number(p.ovr) : null,
-      schoolId: p.schoolId || null,
+      id: p.id, name: p.n, pos: p.p, ovr: p.ovr, schoolId: p.schoolId || null,
     }));
-    const fingerprint = CFBLeaderboard.simpleHash(
-      [
-        state.teamId,
-        state.seasonYear || 2026,
-        recap.record.w,
-        recap.record.l,
-        recap.bowlResult,
-        state.seasonSeed,
-        (state.ownedPlayerIds || []).slice().sort().join(","),
-      ].join("|")
-    );
+    const fingerprint = CFBLeaderboard.simpleHash([
+      state.teamId, state.seasonYear, recap.record.w, recap.record.l, recap.bowlResult,
+      state.seasonSeed, (state.ownedPlayerIds || []).slice().sort().join(","),
+    ].join("|"));
     const entry = {
-      id: String(state.teamId) + "-" + (state.seasonYear || 2026) + "-" + fingerprint,
+      id: String(state.teamId) + "-" + state.seasonYear + "-" + fingerprint,
       fingerprint,
       submittedAt: new Date().toISOString(),
       coachName: (coachName || "").trim().slice(0, 40) || null,
@@ -2459,9 +1760,9 @@
       teamName: t.shortName || t.name,
       teamFullName: t.name,
       teamAbbr: t.abbreviation || null,
-      logo: t.logo || null,
+      logo: t.logo || logoFor(state.teamId),
       conference: t.conference || recap.conference || null,
-      year: state.seasonYear || 2026,
+      year: state.seasonYear,
       record: { w: recap.record.w, l: recap.record.l },
       confRecord: { w: recap.confRecord.w, l: recap.confRecord.l },
       finalRank: recap.finalRank || null,
@@ -2471,7 +1772,12 @@
       offense: t.offense != null ? Number(t.offense) : null,
       defense: t.defense != null ? Number(t.defense) : null,
       shopBuys,
-      keyPlayers: starterSnapshot(roster),
+      keyPlayers: roster
+        ? POS_ORDER.map((pos) => {
+            const p = CFBRosterEngine.starterAt(roster, pos);
+            return p ? { name: p.n, pos, ovr: p.ovr != null ? Number(p.ovr) : null } : null;
+          }).filter(Boolean)
+        : [],
       schedule: scheduleSnapshot(),
     };
     entry.score = CFBLeaderboard.greatnessScore(entry);
@@ -2480,322 +1786,352 @@
     return entry;
   }
 
-  function openSubmitLeaderboardForm() {
-    const host = $("#submitLeaderboardForm");
-    if (!host) return;
-    if (state.phase !== "complete") {
-      toast("Finish the season first");
-      return;
-    }
-    host.hidden = false;
-    host.innerHTML = `
-      <div class="submit-lb-card">
-        <h3>Submit to All-Time Board</h3>
-        <p class="muted small">Saves on this device immediately. To publish for everyone, confirm a GitHub issue (free account). An Action merges it into the public board.</p>
-        <label class="submit-lb-label">Coach name <span class="muted">(optional)</span>
-          <input type="text" id="lbCoachName" maxlength="40" placeholder="e.g. Cole" autocomplete="nickname" />
-        </label>
-        <div class="recap-actions">
-          <button type="button" class="btn btn-primary" id="btnConfirmSubmitLb">Submit season</button>
-          <button type="button" class="btn btn-ghost" id="btnCancelSubmitLb">Cancel</button>
-        </div>
-        <div id="submitLbStatus" class="muted small"></div>
-      </div>`;
-    $("#btnCancelSubmitLb").addEventListener("click", () => {
-      host.hidden = true;
-      host.innerHTML = "";
-    });
-    $("#btnConfirmSubmitLb").addEventListener("click", () => {
-      confirmSubmitLeaderboard().catch((err) => {
-        console.error(err);
-        toast(err.message || "Submit failed");
+  function scheduleSnapshot() {
+    const rows = [];
+    for (const g of userSchedule()) {
+      const res = state.results[g.eventId];
+      let result = null;
+      let score = null;
+      if (res) {
+        const mine = String(res.homeId) === String(state.teamId) ? res.homeScore : res.awayScore;
+        const theirs = String(res.homeId) === String(state.teamId) ? res.awayScore : res.homeScore;
+        result = mine > theirs ? "W" : "L";
+        score = mine + "-" + theirs;
+      }
+      rows.push({
+        week: g.week, label: "Wk " + g.week, oppId: g.opponentId,
+        opp: teamName(g.opponentId), home: g.homeAway !== "away", result, score,
       });
-    });
+    }
+    for (const g of userPostseasonGames()) {
+      const oppId = String(g.homeId) === String(state.teamId) ? g.awayId : g.homeId;
+      const mine = String(g.homeId) === String(state.teamId) ? g.homeScore : g.awayScore;
+      const theirs = String(g.homeId) === String(state.teamId) ? g.awayScore : g.homeScore;
+      rows.push({
+        week: g.week, label: g.bowl || g.label || "Postseason", oppId,
+        opp: teamName(oppId), home: String(g.homeId) === String(state.teamId),
+        result: mine > theirs ? "W" : "L", score: mine + "-" + theirs,
+      });
+    }
+    return rows.slice(0, 24);
   }
 
-  async function confirmSubmitLeaderboard() {
-    const coach = (($("#lbCoachName") && $("#lbCoachName").value) || "").trim();
-    const status = $("#submitLbStatus");
-    if (status) status.textContent = "Building season snapshot…";
-    const entry = await buildLeaderboardEntry(coach);
-    CFBLeaderboard.upsertLocal(entry);
-    const pack = CFBLeaderboard.buildIssueUrl(entry);
-    if (status) {
-      status.innerHTML = pack.tooLong
-        ? "Entry saved locally. Payload is large — JSON copied if permitted; paste into a new GitHub issue titled with <code>[CFB Leaderboard]</code>."
-        : "Entry saved locally. Opening GitHub to publish — click <strong>Submit new issue</strong> on the next page.";
-    }
-    if (pack.tooLong) {
+  function openSubmitModal() {
+    if (state.phase !== "complete") { toast("Finish the season first"); return; }
+    $("#modalTitle").textContent = "Submit to the All-Time Board";
+    $("#modalBody").innerHTML =
+      '<p class="small muted">Saved on this device immediately. To publish it for everyone, confirm the GitHub issue that opens next — an Action merges it into the public board.</p>' +
+      '<label class="eyebrow mt-12" for="lbCoach">Coach name (optional)</label>' +
+      '<input class="search-field" id="lbCoach" maxlength="40" placeholder="e.g. Cole" style="width:100%;padding:10px 12px;border-radius:12px;background:var(--surface);border:1px solid var(--line);color:var(--ink)" />' +
+      '<div class="recap-actions"><button type="button" class="btn btn-primary" id="btnSubmitEntry">Submit season</button></div>' +
+      '<div id="submitStatus" class="small muted mt-8"></div>';
+    $("#modal").hidden = false;
+    $("#btnSubmitEntry").addEventListener("click", async () => {
+      const status = $("#submitStatus");
+      const coach = ($("#lbCoach") && $("#lbCoach").value) || "";
       try {
-        await navigator.clipboard.writeText(pack.body);
-        toast("Saved locally · JSON copied — paste into a new GitHub issue");
-      } catch (_) {
-        toast("Saved locally · open GitHub Issues and paste the submission JSON");
-      }
-      window.open("https://github.com/Coleslaw510/cfb-sim/issues/new?labels=leaderboard&title=" + encodeURIComponent(pack.title), "_blank", "noopener");
-    } else {
-      toast("Saved locally · finish Submit new issue on GitHub to publish");
-      window.open(pack.url, "_blank", "noopener");
-    }
-  }
-
-  async function loadLeaderboardData(force) {
-    if (!force && leaderboardCache.public && leaderboardCache.public.length) {
-      return leaderboardCache;
-    }
-    try {
-      const board = await CFBLeaderboard.fetchPublicBoard();
-      leaderboardCache.public = board.entries || [];
-      leaderboardCache.updatedAt = board.updatedAt;
-    } catch (e) {
-      console.warn(e);
-      if (!leaderboardCache.public) leaderboardCache.public = [];
-    }
-    return leaderboardCache;
-  }
-
-  function renderLeaderboardDetail(entry) {
-    if (!entry) return '<div class="box-empty">Select a season.</div>';
-    const rec = entry.record || {};
-    const conf = entry.confRecord || {};
-    const players = (entry.keyPlayers || [])
-      .map((p) => `<li><span class="lb-pos">${escapeHtml(p.pos || "")}</span> ${escapeHtml(p.name || "")}${p.ovr != null ? ` <span class="muted">OVR ${p.ovr}</span>` : ""}${p.src === "alltime" ? ' <span class="lb-tag">AT</span>' : ""}</li>`)
-      .join("") || "<li class='muted'>No roster snapshot</li>";
-    const shop = (entry.shopBuys || [])
-      .map((p) => `<li>${escapeHtml(p.name || "")} <span class="muted">${escapeHtml(p.pos || "")} · ${p.ovr != null ? p.ovr : "—"}</span></li>`)
-      .join("") || "<li class='muted'>None</li>";
-    const sched = (entry.schedule || [])
-      .map((g) => {
-        const res = g.result ? `<strong class="${g.result === "W" ? "win" : g.result === "L" ? "loss" : ""}">${g.result}</strong>` : "—";
-        const score = g.score ? escapeHtml(g.score) : "";
-        return `<div class="lb-sched-row"><span>${escapeHtml(String(g.label || g.week))}</span><span>${g.home ? "vs" : "@"} ${escapeHtml(g.opp || "")}</span><span>${res} ${score}</span></div>`;
-      })
-      .join("") || '<div class="muted small">No schedule snapshot</div>';
-    return `
-      <div class="lb-detail">
-        <div class="lb-detail-head">
-          ${entry.logo ? `<img src="${entry.logo}" alt="" width="44" height="44" onerror="this.style.visibility='hidden'" />` : ""}
-          <div>
-            <h3>${entry.finalRank ? "#" + entry.finalRank + " " : ""}${escapeHtml(entry.teamFullName || entry.teamName || "Team")} · ${entry.year}</h3>
-            <div class="muted small">${escapeHtml(entry.conference || "")} · ${rec.w}–${rec.l} (${conf.w != null ? conf.w + "–" + conf.l : "—"}) · OVR ${entry.teamOvr != null ? entry.teamOvr : "—"}${entry.coachName ? " · Coach " + escapeHtml(entry.coachName) : ""}</div>
-            <div class="lb-bowl">${escapeHtml(entry.bowlResult || "")}</div>
-            ${entry.summary ? `<div class="muted small">${escapeHtml(entry.summary)}</div>` : ""}
-            ${entry.localPending ? '<div class="lb-pending">On this device — publish via GitHub issue to appear for everyone</div>' : ""}
-          </div>
-        </div>
-        <div class="lb-detail-grid">
-          <div>
-            <h4>Key players</h4>
-            <ul class="lb-list">${players}</ul>
-          </div>
-          <div>
-            <h4>Shop buys</h4>
-            <ul class="lb-list">${shop}</ul>
-          </div>
-        </div>
-        <h4>Schedule / results</h4>
-        <div class="lb-sched">${sched}</div>
-      </div>`;
-  }
-
-  async function renderLeaderboardInto(mount, opts) {
-    if (!mount) return;
-    opts = opts || {};
-    mount.innerHTML = '<div class="box-empty">Loading leaderboard…</div>';
-    await loadLeaderboardData(!!opts.force);
-    const local = CFBLeaderboard.loadLocalHof();
-    const merged = CFBLeaderboard.mergeBoards(leaderboardCache.public, local);
-    const sorted = CFBLeaderboard.sortEntries(merged, leaderboardCache.sort || "score");
-    if (!leaderboardCache.selectedId && sorted[0]) leaderboardCache.selectedId = sorted[0].fingerprint || sorted[0].id;
-    const selected = sorted.find((e) => (e.fingerprint || e.id) === leaderboardCache.selectedId) || sorted[0] || null;
-
-    const rows = sorted.length
-      ? sorted
-          .map((e, idx) => {
-            const id = e.fingerprint || e.id;
-            const rec = e.record || {};
-            const active = selected && (selected.fingerprint || selected.id) === id ? " active" : "";
-            const pending = e.localPending ? '<span class="lb-tag">local</span>' : "";
-            return `<button type="button" class="lb-row${active}" data-id="${escapeHtml(id)}">
-              <span class="lb-rank">${idx + 1}</span>
-              <span class="lb-team">
-                ${e.logo ? `<img src="${e.logo}" alt="" width="28" height="28" onerror="this.style.visibility='hidden'" />` : ""}
-                <span>
-                  <strong>${e.finalRank ? "#" + e.finalRank + " " : ""}${escapeHtml(e.teamName || "Team")}</strong>
-                  <span class="muted small">${e.year}${e.coachName ? " · " + escapeHtml(e.coachName) : ""} ${pending}</span>
-                </span>
-              </span>
-              <span class="lb-rec">${rec.w || 0}–${rec.l || 0}</span>
-              <span class="lb-meta">${e.teamOvr != null ? "OVR " + e.teamOvr : "—"}</span>
-              <span class="lb-score">${e.score || 0}</span>
-            </button>`;
-          })
-          .join("")
-      : '<div class="box-empty">No seasons on the board yet. Finish a season and use <strong>Submit to All-Time Board</strong> on the recap.</div>';
-
-    const updated = leaderboardCache.updatedAt
-      ? new Date(leaderboardCache.updatedAt).toLocaleString("en-US", { timeZone: "America/Chicago" }) + " CT"
-      : "—";
-
-    mount.innerHTML = `
-      <div class="lb-shell">
-        <div class="lb-toolbar">
-          <select id="lbSort">
-            <option value="score">Sort: Greatest</option>
-            <option value="wins">Sort: Wins</option>
-            <option value="rank">Sort: Final rank</option>
-            <option value="ovr">Sort: Team OVR</option>
-            <option value="year">Sort: Year</option>
-            <option value="date">Sort: Submitted</option>
-          </select>
-          <span class="muted small">Public board updated: ${escapeHtml(updated)} · ${sorted.length} season${sorted.length === 1 ? "" : "s"}</span>
-        </div>
-        <div class="lb-layout">
-          <div class="lb-list-pane">${rows}</div>
-          <div class="lb-detail-pane" id="lbDetailPane">${renderLeaderboardDetail(selected)}</div>
-        </div>
-      </div>`;
-
-    const sortSel = mount.querySelector("#lbSort");
-    if (sortSel) {
-      sortSel.value = leaderboardCache.sort || "score";
-      sortSel.addEventListener("change", () => {
-        leaderboardCache.sort = sortSel.value;
-        renderLeaderboardInto(mount, opts);
-      });
-    }
-    mount.querySelectorAll(".lb-row").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        leaderboardCache.selectedId = btn.getAttribute("data-id");
-        renderLeaderboardInto(mount, opts);
-      });
-    });
-  }
-
-
-  /* ---------- Boot ---------- */
-  async function init() {
-    load();
-    const res = await fetch("data/cfb-2026.json");
-    if (!res.ok) throw new Error("Failed to load data");
-    DATA = await res.json();
-    try {
-      const ar = await fetch("data/alltime-players.json");
-      if (ar.ok) {
-        ALLTIME = await ar.json();
-        // Keep catalog costs in sync with roster-engine formula
-        if (ALLTIME && Array.isArray(ALLTIME.players) && typeof CFBRosterEngine !== "undefined") {
-          ALLTIME.players.forEach((p) => {
-            if (p && p.ovr != null) p.cost = CFBRosterEngine.costForOvr(p.ovr);
-          });
+        status.textContent = "Building snapshot…";
+        const entry = await buildLeaderboardEntry(coach);
+        CFBLeaderboard.upsertLocal(entry);
+        boardCache.loaded = false;
+        const pack = CFBLeaderboard.buildIssueUrl(entry);
+        status.textContent = "Saved locally. Opening GitHub…";
+        if (pack.tooLong) {
+          try { await navigator.clipboard.writeText(pack.body); } catch (_) { /* ignore */ }
+          window.open("https://github.com/Coleslaw510/cfb-sim/issues/new?labels=leaderboard&title=" + encodeURIComponent(pack.title), "_blank", "noopener");
+        } else {
+          window.open(pack.url, "_blank", "noopener");
         }
+        toast("Saved locally · finish the GitHub issue to publish");
+      } catch (err) {
+        console.error(err);
+        status.textContent = err.message || "Submit failed";
       }
-    } catch (e) {
-      console.warn("alltime catalog", e);
-      ALLTIME = null;
-    }
-    populateConfFilter();
-    renderPicker();
+    });
+  }
 
-    $("#teamSearch").addEventListener("input", renderPicker);
-    $("#confFilter").addEventListener("change", renderPicker);
-    $("#teamGrid").addEventListener("click", (e) => {
-      const card = e.target.closest(".team-card");
-      if (card) pickTeam(card.dataset.id);
-    });
-    $("#btnSimWeek").addEventListener("click", () => {
-      simNextWeek().catch((err) => {
-        console.error(err);
-        toast("Sim error — see console");
-      });
-    });
-    $("#btnSimPostseason").addEventListener("click", () => {
-      simPostseasonStep(true).catch((err) => {
-        console.error(err);
-        toast("Sim error — see console");
-      });
-    });
-    $("#btnReset").addEventListener("click", resetSeason);
-    const btnFullReset = $("#btnFullReset");
-    if (btnFullReset) btnFullReset.addEventListener("click", fullReset);
-    $("#btnChangeTeam").addEventListener("click", () => {
-      if (!confirm("Leave this season and pick a different team? History is kept; the in-progress season is discarded when you pick.")) return;
-      state.teamId = null;
+  /* ------------------------------------------------------------------ */
+  /* Menu sheet                                                          */
+  /* ------------------------------------------------------------------ */
+  function openMenu() {
+    const items = [
+      { act: "open-shop", label: "All-Time Shop", sub: (state.coins || 0) + " coins" },
+      { act: "open-board", label: "All-Time Board", sub: "" },
+      { act: "how", label: "How it works", sub: "" },
+      { act: "tab", tab: "team", label: "My roster", sub: "" },
+    ];
+    if (state.phase === "complete") items.push({ act: "submit-board", label: "Submit season", sub: "" });
+    $("#sheetBody").innerHTML =
+      '<div class="sheet-list">' +
+      items.map((i) =>
+        '<button type="button" class="sheet-item" data-act="' + i.act + '"' + (i.tab ? ' data-tab="' + i.tab + '"' : "") + ">" +
+        esc(i.label) + '<span class="sub">' + esc(i.sub || "") + "</span></button>").join("") +
+      '<div class="sheet-sep"></div>' +
+      '<button type="button" class="sheet-item" data-act="change-team">Change team<span class="sub">keeps coins</span></button>' +
+      '<button type="button" class="sheet-item danger" data-act="reset-season">Reset this season</button>' +
+      '<button type="button" class="sheet-item danger" data-act="full-reset">Full reset</button>' +
+      "</div>";
+    $("#sheet").hidden = false;
+  }
+
+  function openHow() {
+    $("#modalTitle").textContent = "How the sim works";
+    $("#modalBody").innerHTML =
+      '<div class="stack">' +
+      '<p><b>Engine.</b> Every game is simulated drive by drive. Each possession rolls a touchdown, field goal, or turnover from the two teams’ offense and defense ratings, and the yards, first downs, time of possession, and box score all come from those drives — so the stat sheet matches the score.</p>' +
+      '<p><b>Home field.</b> Worth about 2.4 points. Neutral-site games (rivalries, bowls, CFP) get none.</p>' +
+      '<p><b>Poll.</b> The Top 25 is résumé-based: wins, quality wins, and schedule strength, with extra losses taxed so a 7–5 team cannot outrank a 10–2 team. Brand (preseason AP) is only a nudge.</p>' +
+      '<p><b>Playoff.</b> 12 teams: the ACC, Big Ten, Big 12, and SEC champions plus the best Group of Six champion get auto bids, then seven at-large. The four highest-ranked conference champions are seeded 1–4 and get byes; seeds 5–8 host the first round.</p>' +
+      '<p><b>Bowls.</b> Every other team with six wins goes to one of 42 bowls with real conference tie-ins. No same-conference matchups and no regular-season rematches.</p>' +
+      '<p><b>Shop.</b> Coins are earned from season goals and carry across seasons. Bought players are permanent and always slot into the depth chart by OVR — the best player at each position starts, no matter when you bought them. Ratings boost scales with the actual lineup upgrade.</p>' +
+      '<p><b>Saves.</b> Everything lives in this browser. Change team or reset any time from the menu.</p>' +
+      "</div>";
+    $("#modal").hidden = false;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Season lifecycle                                                    */
+  /* ------------------------------------------------------------------ */
+  function pickTeam(id) {
+    const sameTeam = state.teamId && String(state.teamId) === String(id);
+    if (!sameTeam) {
+      state.teamId = String(id);
+      state.results = {};
+      state.phase = "regular";
+      state.currentWeek = 1;
+      state.postseason = null;
+      state.nonConfOverrides = {};
+      state.seasonSeed = (Date.now() % 1e9) ^ CFBSim.hashSeed(String(id));
+      state.generatedSchedule = null;
+      if (usesGeneratedSchedule()) ensureGeneratedSchedule();
+    }
+    activeCache = { key: null, games: null, schedules: null };
+    invalidatePolls();
+    boostCache = { key: null, boost: null };
+    save();
+    showSeason();
+    renderTopbar();
+    toast("You are coaching " + teamName(id));
+  }
+
+  function archiveSeason() {
+    if (state.phase !== "complete" || !state.teamId) return null;
+    if ((state.history || []).some((h) => Number(h.year) === Number(state.seasonYear) && String(h.teamId) === String(state.teamId))) {
+      return state.history.find((h) => Number(h.year) === Number(state.seasonYear) && String(h.teamId) === String(state.teamId));
+    }
+    const recap = currentSeasonRecap();
+    const entry = {
+      year: state.seasonYear,
+      teamId: state.teamId,
+      teamName: recap.name,
+      record: recStr(recap.record.w, recap.record.l),
+      confRecord: recStr(recap.confRecord.w, recap.confRecord.l),
+      conference: recap.conference,
+      finalRank: recap.finalRank,
+      bowlResult: recap.bowlResult,
+      note: recap.summary,
+    };
+    state.history.push(entry);
+    return entry;
+  }
+
+  async function startNextSeason() {
+    if (!state.teamId) return;
+    if (state.phase !== "complete") { toast("Finish the season first"); return; }
+    busy("Building the " + (state.seasonYear + 1) + " schedule");
+    await nextFrame();
+    try {
+      archiveSeason();
+      const nextYear = state.seasonYear + 1;
+      state.seasonYear = nextYear;
       state.currentWeek = 1;
       state.results = {};
       state.phase = "regular";
       state.postseason = null;
+      state.nonConfOverrides = {};
+      state.seasonSeed = ((Date.now() % 1e9) ^ CFBSim.hashSeed(state.teamId + "|" + nextYear)) >>> 0;
+      state.generatedSchedule = null;
+      ensureGeneratedSchedule();
+      activeCache = { key: null, games: null, schedules: null };
+      invalidatePolls();
       save();
-      showPicker();
-    });
-    $$(".tab").forEach((t) =>
-      t.addEventListener("click", () => switchTab(t.dataset.tab))
-    );
-    $("#depthTeamSelect").addEventListener("change", () => renderDepth());
-
-    // Shop controls
-    const bindShop = () => {
-      const search = $("#shopSearch");
-      const teamF = $("#shopTeamFilter");
-      const posF = $("#shopPosFilter");
-      const sortF = $("#shopSort");
-      if (search) search.addEventListener("input", () => { shopFilter.q = search.value; renderShopGrid(); });
-      if (teamF) teamF.addEventListener("change", () => { shopFilter.teamId = teamF.value; renderShopGrid(); });
-      if (posF) posF.addEventListener("change", () => { shopFilter.pos = posF.value; renderShopGrid(); });
-      if (sortF) sortF.addEventListener("change", () => { shopFilter.sort = sortF.value; renderShopGrid(); });
-      const back = $("#btnShopBack");
-      if (back) back.addEventListener("click", () => closeShop());
-      const go = $("#btnShopStartSeason");
-      if (go) go.addEventListener("click", () => startNextSeason());
-    };
-    bindShop();
-    const browse = $("#btnBrowseShop");
-    if (browse) browse.addEventListener("click", () => openShopFromPicker());
-    const seasonShop = $("#btnSeasonShop");
-    if (seasonShop) seasonShop.addEventListener("click", () => openShopFromSeason());
-    const topShop = $("#btnTopShop");
-    if (topShop) topShop.addEventListener("click", () => openShopFromSeason());
-
-    const topLb = $("#btnTopLeaderboard");
-    if (topLb) topLb.addEventListener("click", () => openLeaderboard(state.teamId ? "season" : "picker"));
-    const browseLb = $("#btnBrowseLeaderboard");
-    if (browseLb) browseLb.addEventListener("click", () => openLeaderboard("picker"));
-    const lbBack = $("#btnLeaderboardBack");
-    if (lbBack) lbBack.addEventListener("click", () => closeLeaderboard());
-    const lbRefresh = $("#btnLeaderboardRefresh");
-    if (lbRefresh) lbRefresh.addEventListener("click", () => {
-      leaderboardCache.public = [];
-      const mount = $("#view-leaderboard") && !$("#view-leaderboard").hidden
-        ? $("#leaderboardMount")
-        : $("#leaderboardMountSeason");
-      renderLeaderboardInto(mount || $("#leaderboardMount"), { force: true });
-    });
-
-    if (usesGeneratedSchedule()) ensureGeneratedSchedule();
-    const params = new URLSearchParams(location.search);
-    const btnMode = $("#btnModeCFB");
-    if (btnMode) btnMode.addEventListener("click", () => {
-      history.replaceState({}, "", "?mode=cfb");
-      showPicker();
-      updateCoinUI();
-    });
-    if (state.teamId && DATA.teams[state.teamId] && DATA.teams[state.teamId].isFbs) {
-      showSeason();
-      updateCoinUI();
-    } else if (params.get("mode") === "cfb" || params.get("mode") === "college") {
-      showPicker();
-      updateCoinUI();
-    } else if ($("#view-mode")) {
-      showMode();
-      updateCoinUI();
-    } else {
-      showPicker();
-      updateCoinUI();
+    } finally {
+      busyOff();
     }
+    showSeason();
+    switchTab("season");
+    toast(state.seasonYear + " season ready");
   }
 
-  init().catch((err) => {
-    console.error(err);
-    $("#teamGrid").innerHTML = '<div class="empty">Could not load data/cfb-2026.json. Serve over HTTP.</div>';
-  });
+  function resetSeason() {
+    if (!state.teamId) return;
+    state.results = {};
+    state.phase = "regular";
+    state.currentWeek = 1;
+    state.postseason = null;
+    state.nonConfOverrides = {};
+    state.seasonSeed = (Date.now() % 1e9) >>> 0;
+    state.generatedSchedule = null;
+    if (usesGeneratedSchedule()) ensureGeneratedSchedule();
+    activeCache = { key: null, games: null, schedules: null };
+    invalidatePolls();
+    save();
+    showSeason();
+    switchTab("season");
+    toast("Season reset");
+  }
+
+  function fullReset() {
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+      LEGACY_KEYS.forEach((k) => localStorage.removeItem(k));
+    } catch (_) { /* ignore */ }
+    state = createFreshState();
+    activeCache = { key: null, games: null, schedules: null };
+    invalidatePolls();
+    boostCache = { key: null, boost: null };
+    showLanding();
+    toast("Everything reset");
+  }
+
+  function confirmModal(title, body, label, onYes) {
+    $("#modalTitle").textContent = title;
+    $("#modalBody").innerHTML = '<p>' + esc(body) + "</p>" +
+      '<div class="recap-actions"><button type="button" class="btn btn-danger" id="btnConfirmYes">' + esc(label) + "</button>" +
+      '<button type="button" class="btn" data-close="modal">Cancel</button></div>';
+    $("#modal").hidden = false;
+    $("#btnConfirmYes").addEventListener("click", () => {
+      $("#modal").hidden = true;
+      onYes();
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Global events                                                       */
+  /* ------------------------------------------------------------------ */
+  function closeOverlays() {
+    $("#modal").hidden = true;
+    $("#sheet").hidden = true;
+  }
+
+  function wireEvents() {
+    document.addEventListener("click", (ev) => {
+      const closer = ev.target.closest("[data-close]");
+      if (closer) { closeOverlays(); return; }
+
+      const teamCard = ev.target.closest("[data-team]");
+      if (teamCard) { pickTeam(teamCard.dataset.team); return; }
+
+      const buy = ev.target.closest("[data-buy]");
+      if (buy) { buyPlayer(buy.dataset.buy); return; }
+
+      const tabBtn = ev.target.closest("#tabbar .tab");
+      if (tabBtn) { switchTab(tabBtn.dataset.tab, true); return; }
+
+      const seg = ev.target.closest(".seg-btn");
+      if (seg) {
+        if (seg.closest("#leagueSeg")) { leagueSub = seg.dataset.sub; renderLeague(); }
+        else if (seg.closest("#statsSeg")) { statsSub = seg.dataset.sub; renderStats(); }
+        return;
+      }
+
+      const chip = ev.target.closest("#shopPosChips .chip");
+      if (chip) {
+        shopFilter.pos = chip.dataset.pos || "";
+        shopFilter.limit = 60;
+        $$("#shopPosChips .chip").forEach((c) => c.classList.toggle("active", c === chip));
+        renderShopGrid();
+        return;
+      }
+
+      const afford = ev.target.closest("[data-afford]");
+      if (afford) {
+        shopFilter.afford = !shopFilter.afford;
+        shopFilter.limit = 60;
+        afford.classList.toggle("active", shopFilter.afford);
+        renderShopGrid();
+        return;
+      }
+
+      const act = ev.target.closest("[data-act]");
+      if (!act) return;
+      const name = act.dataset.act;
+      if (name === "shop-more") { shopFilter.limit += 60; renderShopGrid(); return; }
+      if (name === "advance") { advancePrimary(); return; }
+      if (name === "sim-4") { simWeeks(4); return; }
+      if (name === "sim-end") { simToEndOfSeason(); return; }
+      if (name === "next-season") { startNextSeason(); return; }
+      if (name === "open-shop") { closeOverlays(); showShop(); return; }
+      if (name === "open-board") { closeOverlays(); showBoard(); return; }
+      if (name === "submit-board") { closeOverlays(); openSubmitModal(); return; }
+      if (name === "how") { closeOverlays(); openHow(); return; }
+      if (name === "tab") { closeOverlays(); switchTab(act.dataset.tab, true); return; }
+      if (name === "box") { openBoxModal(act.dataset.event); return; }
+      if (name === "change-team") { closeOverlays(); showPicker(); return; }
+      if (name === "reset-season") {
+        closeOverlays();
+        confirmModal("Reset this season?", "All games and results for " + state.seasonYear + " are deleted. Coins, shop players, and history stay.", "Reset season", resetSeason);
+        return;
+      }
+      if (name === "full-reset") {
+        closeOverlays();
+        confirmModal("Full reset?", "Deletes the dynasty, coins, shop players, and history from this browser.", "Delete everything", fullReset);
+      }
+    });
+
+    $("#btnModeCFB").addEventListener("click", () => {
+      if (state.teamId) showSeason();
+      else showPicker();
+    });
+    $("#btnLandingBoard").addEventListener("click", showBoard);
+    $("#btnBrowseShop").addEventListener("click", showShop);
+    $("#btnBrowseLeaderboard").addEventListener("click", showBoard);
+    $("#btnMenu").addEventListener("click", openMenu);
+    $("#coinChip").addEventListener("click", showShop);
+    $("#btnTeamHome").addEventListener("click", () => switchTab("season"));
+    $("#btnShopBack").addEventListener("click", () => { if (state.teamId) showSeason(); else showLanding(); });
+    $("#btnLeaderboardBack").addEventListener("click", () => { if (state.teamId) showSeason(); else showLanding(); });
+    $("#btnLeaderboardRefresh").addEventListener("click", () => { boardCache.loaded = false; showBoard(); });
+    $("#teamSearch").addEventListener("input", renderPicker);
+    $("#confFilter").addEventListener("change", renderPicker);
+    $("#shopSearch").addEventListener("input", () => { shopFilter.limit = 60; renderShopGrid(); });
+    $("#shopTeamFilter").addEventListener("change", () => { shopFilter.limit = 60; renderShopGrid(); });
+    $("#shopSort").addEventListener("change", () => { shopFilter.limit = 60; renderShopGrid(); });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") closeOverlays();
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Boot                                                                */
+  /* ------------------------------------------------------------------ */
+  async function boot() {
+    load();
+    try {
+      const [data, alltime] = await Promise.all([
+        fetch("data/cfb-2026.json").then((r) => { if (!r.ok) throw new Error("data/cfb-2026.json"); return r.json(); }),
+        fetch("data/alltime-players.json").then((r) => (r.ok ? r.json() : { players: [], teams: {} })),
+      ]);
+      DATA = data;
+      ALLTIME = alltime;
+    } catch (err) {
+      console.error(err);
+      document.body.insertAdjacentHTML("afterbegin",
+        '<div style="padding:16px;background:#7f1d1d;color:#fff">Could not load sim data. Serve the site over http (GitHub Pages) instead of opening the file directly.</div>');
+      return;
+    }
+    wireEvents();
+    if (!state.teamId) { showLanding(); return; }
+    if (usesGeneratedSchedule() && !state.generatedSchedule) {
+      busy("Rebuilding " + state.seasonYear + " schedule");
+      await nextFrame();
+      ensureGeneratedSchedule();
+      busyOff();
+      save();
+    }
+    await computeBoost();
+    showSeason();
+  }
+
+  boot();
 })();

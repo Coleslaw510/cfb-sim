@@ -128,7 +128,7 @@
     GOAL_DEFS,
     evaluateSeasonGoals,
     payoutTotal,
-    STARTING_COINS: 250,
+    STARTING_COINS: 500,
     BEAT_TOP25_BONUS: 60,
   };
 })(window);

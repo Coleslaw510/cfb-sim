@@ -1,4 +1,4 @@
-/* CFB 2026 simulation engine — drive-based + postseason selection */
+/* CFB simulation engine — drive-based games, postseason, schedule generation */
 (function (global) {
   "use strict";
 
@@ -8,6 +8,11 @@
   const POWER4 = new Set(["1", "4", "5", "8"]); // ACC, Big 12, Big Ten, SEC
   const G6 = new Set(["151", "12", "15", "17", "9", "37"]); // American, CUSA, MAC, MW, Pac-12, Sun Belt
   const INDEPENDENT = "18";
+  const NOTRE_DAME = "87";
+
+  /* ------------------------------------------------------------------ */
+  /* RNG + math helpers                                                  */
+  /* ------------------------------------------------------------------ */
 
   function mulberry32(a) {
     return function () {
@@ -20,8 +25,9 @@
 
   function hashSeed(str) {
     let h = 2166136261;
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
+    const s = String(str);
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
       h = Math.imul(h, 16777619);
     }
     return h >>> 0;
@@ -29,6 +35,13 @@
 
   function clamp(n, lo, hi) {
     return Math.max(lo, Math.min(hi, n));
+  }
+
+  function gauss(rng) {
+    // Box–Muller, clamped to keep tails sane
+    const u = Math.max(1e-9, rng());
+    const v = Math.max(1e-9, rng());
+    return clamp(Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v), -3, 3);
   }
 
   function pickName(rng) {
@@ -55,7 +68,7 @@
     return u.slice(0, 6);
   }
 
-  /** Resolve a depth-chart player { name, class }; fall back to generic. */
+  /** Resolve a depth-chart player { name, class, ovr }; fall back to generic. */
   function depthPlayer(roster, pos, slot, rng) {
     if (roster && roster.depth && roster.players) {
       const idxs = roster.depth[pos] || [];
@@ -76,29 +89,188 @@
     return { name: pickName(rng), class: "", ovr: null };
   }
 
-  function depthName(roster, pos, slot, rng) {
-    return depthPlayer(roster, pos, slot, rng).name;
-  }
+  /* ------------------------------------------------------------------ */
+  /* Game simulation                                                     */
+  /* ------------------------------------------------------------------ */
 
   /**
-   * Expected team points for modern FBS scoring (~27 PPG league average).
-   * Slightly under the prior ~29 PPG / ~58 totals tune — not a return to low-scoring.
-   * Ratings in this dataset center near ~60, not 50.
+   * Drive rates from offense vs defense (ratings ~40–99, centered near 75).
+   * 10 rating points of edge ≈ 7 points on the scoreboard.
+   * HFA is applied as a small bump to the home offense only (~2.3 pts).
    */
-  function expectedPoints(off, def, homeBoost) {
-    const base = 23.4 + (off - 60) * 0.47 - (def - 60) * 0.40 + homeBoost;
-    return clamp(base, 10, 54);
+  function driveRates(off, def, hfa) {
+    const edge = (Number(off || 75) - Number(def || 75)) / 10;
+    const pTD = clamp(0.242 + edge * 0.066 + (hfa || 0) * 0.024, 0.09, 0.60);
+    const pFG = clamp(0.128 + edge * 0.007 + (hfa || 0) * 0.004, 0.05, 0.22);
+    const pTO = clamp(0.104 - edge * 0.007, 0.045, 0.17);
+    return { pTD, pFG, pTO };
   }
 
+  function quarterForDrive(i, drives, rng) {
+    const base = Math.min(4, Math.floor((i * 4) / Math.max(1, drives)) + 1);
+    const roll = rng();
+    if (roll < 0.08 && base > 1) return base - 1;
+    if (roll > 0.94 && base < 4) return base + 1;
+    return base;
+  }
 
-  /**
-   * Realistic college football overtime.
-   * Each OT period both teams get the same number of possessions (or 2-pt tries),
-   * so you cannot "lose by 10 in OT" from unequal period counts.
-   */
+  /** One team's offensive afternoon: points, yards, turnovers, quarter splits. */
+  function runOffense(team, oppDef, opts) {
+    const rng = opts.rng;
+    const drives = opts.drives;
+    const hfa = opts.hfa || 0;
+    const rates = opts.rates || driveRates(team.offense, oppDef.defense, hfa);
+    const quarters = [0, 0, 0, 0];
+    let points = 0;
+    let tds = 0;
+    let fgs = 0;
+    let turnovers = 0;
+    let ints = 0;
+    let fumbles = 0;
+    let passYds = 0;
+    let rushYds = 0;
+    let plays = 0;
+    let sacks = 0;
+    const passBias = clamp(0.56 + (rng() - 0.5) * 0.14 + (Number(team.offense || 75) - 75) * 0.002, 0.44, 0.70);
+
+    for (let i = 0; i < drives; i++) {
+      const q = quarterForDrive(i, drives, rng);
+      const roll = rng();
+      const start = 20 + Math.floor(rng() * 22); // own 20–41
+      let gained = 0;
+      let pts = 0;
+
+      if (roll < rates.pTD) {
+        gained = 100 - start + Math.floor(rng() * 6);
+        pts = 7;
+        tds += 1;
+      } else if (roll < rates.pTD + rates.pFG) {
+        gained = 32 + Math.floor(rng() * 22);
+        pts = 3;
+        fgs += 1;
+      } else if (roll < rates.pTD + rates.pFG + rates.pTO) {
+        gained = 8 + Math.floor(rng() * 26);
+        turnovers += 1;
+        if (rng() < 0.56) ints += 1;
+        else fumbles += 1;
+      } else if (roll < rates.pTD + rates.pFG + rates.pTO + 0.08) {
+        gained = 18 + Math.floor(rng() * 24); // turnover on downs
+      } else {
+        gained = 14 + Math.floor(rng() * 26); // punt
+      }
+
+      // Big plays: every drive gets a little extra variance
+      gained = Math.max(0, Math.round(gained * (0.88 + rng() * 0.28)));
+      const passShare = clamp(passBias + (rng() - 0.5) * 0.22, 0.34, 0.82);
+      passYds += Math.round(gained * passShare);
+      rushYds += gained - Math.round(gained * passShare);
+      plays += Math.round(2.6 + gained / 11 + rng() * 3);
+      if (rng() < 0.16) sacks += 1;
+      points += pts;
+      quarters[q - 1] += pts;
+    }
+
+    // Safeties (rare) and tiny score corrections to keep totals believable
+    if (rng() < 0.035) {
+      points += 2;
+      quarters[Math.floor(rng() * 4)] += 2;
+    }
+
+    const ypa = clamp(6.4 + (rng() - 0.5) * 2.2, 4.6, 11.5);
+    const passAtt = clamp(Math.round(passYds / ypa), 14, 56);
+    const compPct = clamp(0.60 + (rng() - 0.5) * 0.14, 0.44, 0.78);
+    const completions = clamp(Math.round(passAtt * compPct), 6, passAtt - 1);
+    const ypc = clamp(4.1 + (rng() - 0.5) * 1.6, 2.6, 7.0);
+    const rushAtt = clamp(Math.round(rushYds / ypc), 16, 52);
+    const thirdDownAtt = clamp(Math.round(9 + rng() * 8), 8, 18);
+    const thirdDownConv = clamp(
+      Math.round(thirdDownAtt * clamp(0.34 + (points - 24) * 0.004 + (rng() - 0.5) * 0.16, 0.18, 0.68)),
+      1,
+      thirdDownAtt
+    );
+
+    return {
+      points,
+      quarters,
+      tds,
+      fgs,
+      turnovers,
+      ints,
+      fumbles,
+      passYds,
+      rushYds,
+      totalYds: passYds + rushYds,
+      passAtt,
+      completions,
+      rushAtt,
+      plays,
+      sacks,
+      thirdDownAtt,
+      thirdDownConv,
+      passBias,
+    };
+  }
+
+  function leadersFor(roster, off, oppDef, rng) {
+    const qb = depthPlayer(roster, "QB", 0, rng);
+    const rb1 = depthPlayer(roster, "RB", 0, rng);
+    const rb2 = depthPlayer(roster, "RB", 1, rng);
+    const wr1 = depthPlayer(roster, "WR", 0, rng);
+    const wr2 = depthPlayer(roster, "WR", 1, rng);
+    const wr3 = depthPlayer(roster, "WR", 2, rng);
+    const te1 = depthPlayer(roster, "TE", 0, rng);
+
+    const passTds = clamp(Math.round(off.points / 9 + (rng() - 0.45) * 1.6), 0, 6);
+    const rushTds = clamp(Math.round(off.points / 13) - Math.floor(passTds * 0.35), 0, 5);
+
+    const rush1 = Math.round(off.rushYds * (0.54 + rng() * 0.16));
+    const rush2 = Math.max(0, off.rushYds - rush1 - Math.round(rng() * 16));
+    const qbRush = Math.max(0, Math.round(rng() * 22 - 6));
+
+    const share1 = 0.26 + rng() * 0.12;
+    const share2 = 0.15 + rng() * 0.09;
+    const share3 = 0.09 + rng() * 0.07;
+    const shareTE = 0.08 + rng() * 0.07;
+    const rec1 = Math.round(off.passYds * share1);
+    const rec2 = Math.round(off.passYds * share2);
+    const rec3 = Math.round(off.passYds * share3);
+    const recTE = Math.round(off.passYds * shareTE);
+
+    const recv = [
+      { name: wr1.name, class: wr1.class, rec: clamp(Math.round(off.completions * (0.24 + rng() * 0.1)), 1, 14), yds: rec1, td: Math.min(passTds, 2) },
+      { name: wr2.name, class: wr2.class, rec: clamp(Math.round(off.completions * (0.17 + rng() * 0.08)), 1, 12), yds: rec2, td: Math.max(0, Math.min(passTds - 1, 1)) },
+      { name: te1.name, class: te1.class, rec: clamp(Math.round(off.completions * (0.13 + rng() * 0.07)), 1, 9), yds: recTE, td: Math.max(0, Math.min(passTds - 2, 1)) },
+      { name: wr3.name, class: wr3.class, rec: clamp(Math.round(off.completions * (0.10 + rng() * 0.06)), 0, 8), yds: rec3, td: 0 },
+    ].filter((p) => p.rec > 0);
+
+    return {
+      passing: {
+        name: qb.name,
+        class: qb.class,
+        comp: off.completions,
+        att: off.passAtt,
+        yds: off.passYds,
+        td: passTds,
+        int: off.ints,
+      },
+      rushing: [
+        { name: rb1.name, class: rb1.class, att: Math.round(off.rushAtt * 0.58), yds: rush1, td: Math.min(rushTds, 2) },
+        { name: rb2.name, class: rb2.class, att: Math.max(2, off.rushAtt - Math.round(off.rushAtt * 0.58) - 3), yds: rush2, td: Math.max(0, rushTds - 2) },
+        { name: qb.name, class: qb.class, att: Math.max(2, Math.round(off.rushAtt * 0.12)), yds: qbRush, td: 0 },
+      ],
+      receiving: recv,
+      defense: null,
+    };
+  }
+
+  function formatTOP(minutes) {
+    const m = Math.floor(minutes);
+    const s = Math.floor((minutes - m) * 60);
+    return m + ":" + String(s).padStart(2, "0");
+  }
+
   function simulateCollegeOT(homeExp, awayExp, rng) {
     function possessionPoints(offenseExp, defenseExp) {
-      // From the opponent 25: modern CFB OT scoring rates are high
       const edge = (offenseExp - defenseExp) * 0.012;
       const pScore = clamp(0.78 + edge, 0.55, 0.92);
       const pTdGivenScore = clamp(0.62 + edge * 0.5, 0.45, 0.78);
@@ -125,208 +297,85 @@
       }
       if (home !== away) break;
     }
-    // Extremely rare safety: force a deciding 2-pt for home if still tied
-    if (home === away) {
-      home += 2;
-    }
+    if (home === away) home += 2;
     return { home, away, periods: period };
   }
 
   function simulateGame(homeTeam, awayTeam, meta) {
-    const seed = hashSeed(
-      String(meta.eventId) + "|" + String(meta.week) + "|" + String(meta.seasonSeed || 0)
-    );
+    meta = meta || {};
+    const seed = hashSeed(String(meta.eventId) + "|" + String(meta.week) + "|" + String(meta.seasonSeed || 0));
     const rng = mulberry32(seed);
 
-    const homeBoost = meta.neutralSite ? 0 : 2.2;
-    let homeExp, awayExp, ovrGap, absGap;
+    const neutral = !!meta.neutralSite;
+    const hfa = neutral ? 0 : 1;
+
+    let homeRates, awayRates;
     if (meta.homeExp != null && meta.awayExp != null) {
-      // Matchup mode: drive expected points from an external projection (e.g. FPI).
-      homeExp = clamp(Number(meta.homeExp), 8, 58);
-      awayExp = clamp(Number(meta.awayExp), 8, 58);
-      ovrGap = homeExp - awayExp;
-      absGap = Math.abs(ovrGap);
+      // Matchup mode: drive rates derived from an external points projection
+      const expToRates = (exp) => {
+        const perDrive = clamp(Number(exp), 5, 55) / 12.5;
+        const pFG = 0.12;
+        const pTD = clamp((perDrive - pFG * 3) / 7, 0.06, 0.55);
+        return { pTD, pFG, pTO: 0.10 };
+      };
+      homeRates = expToRates(meta.homeExp);
+      awayRates = expToRates(meta.awayExp);
     } else {
-      homeExp = expectedPoints(homeTeam.offense, awayTeam.defense, homeBoost);
-      awayExp = expectedPoints(awayTeam.offense, homeTeam.defense, 0);
-
-      // Talent gap: overall mismatches should win more often (upsets still happen).
-      const homeOvr = Number(homeTeam.overall);
-      const awayOvr = Number(awayTeam.overall);
-      ovrGap = (Number.isFinite(homeOvr) ? homeOvr : 60) - (Number.isFinite(awayOvr) ? awayOvr : 60);
-      absGap = Math.abs(ovrGap);
-      // ~0.22 pts expected swing per OVR (on top of off/def already in expectedPoints)
-      homeExp = clamp(homeExp + ovrGap * 0.22, 8, 58);
-      awayExp = clamp(awayExp - ovrGap * 0.22, 8, 58);
+      homeRates = driveRates(homeTeam.offense, awayTeam.defense, hfa);
+      awayRates = driveRates(awayTeam.offense, homeTeam.defense, 0);
     }
 
-    // Modern CFB: ~11–14 possessions per side is common
-    const homeDrives = 11 + Math.floor(rng() * 4);
-    const awayDrives = 11 + Math.floor(rng() * 4);
+    // Pace: shared game tempo, so both teams' drive counts move together
+    const pace = 0.95 + rng() * 0.12;
+    const homeDrives = clamp(Math.round((11 + rng() * 3) * pace), 9, 16);
+    const awayDrives = clamp(Math.round((11 + rng() * 3) * pace), 9, 16);
 
-    function scoreFromDrives(expPts, drives) {
-      let pts = 0;
-      let td = 0;
-      let fg = 0;
-      let to = 0;
-      // ~5.45 pts per scoring drive on avg (mix of TDs/FGs) → divisor tracks expPts
-      const pScore = clamp(expPts / (drives * 5.45), 0.22, 0.78);
-      // Tighter game-script variance when talent gap is large (fewer coin-flip mismatches)
-      const tempoSpread = absGap >= 12 ? 0.12 : absGap >= 7 ? 0.16 : 0.22;
-      const tempo = clamp(0.90 + rng() * tempoSpread, 0.88, 1.14);
-      const pAdj = clamp(pScore * tempo, 0.18, 0.82);
-      for (let i = 0; i < drives; i++) {
-        const r = rng();
-        // ~70% of scoring drives are TDs in modern FBS
-        if (r < pAdj * 0.70) {
-          pts += 7;
-          td += 1;
-        } else if (r < pAdj) {
-          pts += 3;
-          fg += 1;
-        } else if (r < pAdj + 0.07) {
-          to += 1;
-        }
-      }
-      if (rng() < 0.045) pts += 2; // safety
-      return { pts, td, fg, to };
-    }
+    const homeOff = runOffense(homeTeam, awayTeam, { rng, drives: homeDrives, hfa, rates: homeRates });
+    const awayOff = runOffense(awayTeam, homeTeam, { rng, drives: awayDrives, hfa: 0, rates: awayRates });
 
-    let homeS = scoreFromDrives(homeExp, homeDrives);
-    let awayS = scoreFromDrives(awayExp, awayDrives);
-
-    // Avoid ultra-low combined totals that feel pre-spread-era
-    if (homeS.pts + awayS.pts < 21) {
-      if (rng() < 0.5) homeS.pts += 7;
-      else awayS.pts += 7;
-    }
-
-    // Upset dampener: big favorites still lose sometimes, but not constantly.
-    // When |OVR gap| is large and the underdog is ahead (or tied heading to OT),
-    // chance to "rescue" the favorite with a late scoring bump.
-    if (absGap >= 6) {
-      const homeFav = ovrGap > 0;
-      const favPts = homeFav ? homeS.pts : awayS.pts;
-      const dogPts = homeFav ? awayS.pts : homeS.pts;
-      if (favPts <= dogPts) {
-        // gap 6 ≈ 11%, gap 10 ≈ 33%, gap 15 ≈ 60%, capped ~72%
-        const pRescue = clamp((absGap - 5) * 0.055, 0, 0.72);
-        if (rng() < pRescue) {
-          let need = dogPts - favPts + 3 + Math.floor(rng() * 5);
-          let add = 0;
-          while (add < need) add += rng() < 0.68 ? 7 : 3;
-          if (homeFav) homeS.pts += add;
-          else awayS.pts += add;
-        }
-      }
-    }
-
-    // College OT: equal possessions each period from the opponent ~25.
-    // Periods 1–2: possession → TD (7) / FG (3) / no score (0).
-    // Period 3+: alternating 2-point tries only (0 or 2). Margins stay small.
+    // Overtime: equal possessions, no "lost by 10 in OT"
     let ot = false;
     let otPeriods = 0;
-    if (homeS.pts === awayS.pts) {
+    const homeExpPts = homeOff.points;
+    const awayExpPts = awayOff.points;
+    if (homeOff.points === awayOff.points) {
       ot = true;
-      const otResult = simulateCollegeOT(homeExp, awayExp, rng);
-      homeS.pts += otResult.home;
-      awayS.pts += otResult.away;
+      const otResult = simulateCollegeOT(homeExpPts, awayExpPts, rng);
+      homeOff.points += otResult.home;
+      awayOff.points += otResult.away;
       otPeriods = otResult.periods;
     }
 
-    function yardsBundle(pts, off, def, isHome) {
-      // Modern FBS lean pass-first but still allows grind-it-out / option looks
-      const passShare = clamp(0.58 + (rng() - 0.5) * 0.22 + (off - 60) * 0.0015, 0.44, 0.74);
-      const totalOff = clamp(
-        370 + (off - def) * 3.6 + (pts - 27) * 6.8 + (rng() - 0.5) * 75,
-        190,
-        700
-      );
-      let passYds = Math.round(totalOff * passShare);
-      let rushYds = Math.round(totalOff - passYds);
-      // Soft floor: teams that put up points should rarely be stuck under ~100 pass yards
-      if (pts >= 17 && passYds < 105) {
-        const bump = 105 - passYds + Math.floor(rng() * 25);
-        passYds += bump;
-        rushYds = Math.max(40, rushYds - Math.floor(bump * 0.35));
-      } else if (pts >= 28 && passYds < 150) {
-        const bump = 150 - passYds + Math.floor(rng() * 30);
-        passYds += bump;
-        rushYds = Math.max(50, rushYds - Math.floor(bump * 0.3));
-      }
-      // Target ~6.5–8.0 YPA for average/good offenses; derive attempts from yards
-      const ypa = clamp(
-        6.5 + (off - 60) * 0.04 + (pts - 27) * 0.03 + (rng() - 0.5) * 1.5,
-        4.5,
-        11.8
-      );
-      const passAtt = clamp(Math.round(passYds / ypa + (rng() - 0.5) * 3), 18, 58);
-      const completions = clamp(
-        Math.round(passAtt * (0.615 + (off - 60) * 0.0028 + (rng() - 0.5) * 0.07)),
-        9,
-        passAtt - 1
-      );
-      const rushAtt = clamp(Math.round(29 + (1 - passShare) * 18 + (rng() - 0.5) * 6), 20, 55);
-      const interceptions = Math.max(0, Math.round((rng() < 0.32 ? 1 : 0) + (rng() < 0.10 ? 1 : 0)));
-      const fumblesLost = Math.max(0, (rng() < 0.25 ? 1 : 0) + (rng() < 0.07 ? 1 : 0));
-      const turnovers = interceptions + fumblesLost;
+    // Time of possession from plays (both sides sum to 60:00)
+    const totalPlays = homeOff.plays + awayOff.plays || 1;
+    const homeMinutes = clamp(30 + ((homeOff.plays - awayOff.plays) / totalPlays) * 22 + gauss(rng) * 1.5, 22, 38);
+
+    function statsFor(off, oppOff, minutes) {
       return {
-        passYds,
-        rushYds,
-        totalYds: passYds + rushYds,
-        passAtt,
-        completions,
-        rushAtt,
-        interceptions,
-        fumblesLost,
-        turnovers,
-        thirdDownConv: clamp(Math.round(4 + rng() * 9), 2, 14),
-        thirdDownAtt: clamp(Math.round(11 + rng() * 5), 10, 18),
-        timeOfPoss: null,
-        isHome,
+        points: off.points,
+        quarters: off.quarters,
+        totalYds: off.totalYds,
+        passYds: off.passYds,
+        rushYds: off.rushYds,
+        passAtt: off.passAtt,
+        completions: off.completions,
+        rushAtt: off.rushAtt,
+        turnovers: off.turnovers,
+        interceptions: off.ints,
+        fumblesLost: off.fumbles,
+        sacks: oppOff.sacks,
+        thirdDownConv: off.thirdDownConv,
+        thirdDownAtt: off.thirdDownAtt,
+        firstDowns: clamp(Math.round(off.totalYds / 17 + (rng() - 0.5) * 4), 8, 34),
+        timeOfPoss: formatTOP(minutes),
       };
     }
 
-    const homeY = yardsBundle(homeS.pts, homeTeam.offense, awayTeam.defense, true);
-    const awayY = yardsBundle(awayS.pts, awayTeam.offense, homeTeam.defense, false);
+    const homeY = statsFor(homeOff, awayOff, homeMinutes);
+    const awayY = statsFor(awayOff, homeOff, 60 - homeMinutes);
 
-    homeY.turnovers = Math.max(homeY.turnovers, homeS.to > 0 ? homeS.to : homeY.turnovers);
-    awayY.turnovers = Math.max(awayY.turnovers, awayS.to > 0 ? awayS.to : awayY.turnovers);
-
-    const homePossMin = clamp(26 + (homeY.rushAtt - awayY.rushAtt) * 0.15 + (rng() - 0.5) * 4, 24, 36);
-    homeY.timeOfPoss = formatTOP(homePossMin);
-    awayY.timeOfPoss = formatTOP(60 - homePossMin);
-
-    function leadersFor(roster, yds, pts) {
-      const qb = depthPlayer(roster, "QB", 0, rng);
-      const rb1 = depthPlayer(roster, "RB", 0, rng);
-      const rb2 = depthPlayer(roster, "RB", 1, rng);
-      const wr1 = depthPlayer(roster, "WR", 0, rng);
-      const wr2 = depthPlayer(roster, "WR", 1, rng);
-      const te1 = depthPlayer(roster, "TE", 0, rng);
-      const passTds = clamp(Math.round(pts / 10 + (rng() - 0.4)), 0, 5);
-      const rushTds = Math.max(0, Math.round(pts / 14) - Math.floor(passTds * 0.4));
-      const rush1 = Math.round(yds.rushYds * (0.55 + rng() * 0.2));
-      const rush2 = Math.max(8, yds.rushYds - rush1 - Math.round(rng() * 20));
-      const recYds = Math.round(yds.passYds * (0.28 + rng() * 0.15));
-      const recYds2 = Math.round(yds.passYds * (0.18 + rng() * 0.1));
-      // Prefer WR; occasionally TE for receiving leader
-      const recP = rng() < 0.18 ? te1 : wr1;
-      return {
-        passing: { name: qb.name, class: qb.class, comp: yds.completions, att: yds.passAtt, yds: yds.passYds, td: passTds, int: yds.interceptions },
-        rushing: [
-          { name: rb1.name, class: rb1.class, att: Math.round(yds.rushAtt * 0.55), yds: rush1, td: Math.min(rushTds, 2) },
-          { name: rb2.name, class: rb2.class, att: Math.max(3, yds.rushAtt - Math.round(yds.rushAtt * 0.55) - 4), yds: Math.max(0, rush2), td: Math.max(0, rushTds - 2) },
-        ],
-        receiving: [
-          { name: recP.name, class: recP.class, rec: clamp(Math.round(3 + rng() * 6), 2, 10), yds: recYds, td: Math.min(passTds, 2) },
-          { name: wr2.name, class: wr2.class, rec: clamp(Math.round(2 + rng() * 5), 1, 8), yds: recYds2, td: Math.max(0, Math.min(passTds - 1, 1)) },
-        ],
-      };
-    }
-
-    const homeLeaders = leadersFor(meta.homeRoster || null, homeY, homeS.pts);
-    const awayLeaders = leadersFor(meta.awayRoster || null, awayY, awayS.pts);
+    const homeLeaders = leadersFor(meta.homeRoster || null, homeOff, awayOff, rng);
+    const awayLeaders = leadersFor(meta.awayRoster || null, awayOff, homeOff, rng);
 
     return {
       eventId: meta.eventId,
@@ -334,13 +383,13 @@
       label: meta.label || null,
       bowl: meta.bowl || null,
       round: meta.round || null,
-      neutralSite: !!meta.neutralSite,
+      neutralSite: neutral,
       ot,
       otPeriods,
       homeId: homeTeam.id,
       awayId: awayTeam.id,
-      homeScore: homeS.pts,
-      awayScore: awayS.pts,
+      homeScore: homeOff.points,
+      awayScore: awayOff.points,
       homeStats: homeY,
       awayStats: awayY,
       homeLeaders,
@@ -348,11 +397,9 @@
     };
   }
 
-  function formatTOP(minutes) {
-    const m = Math.floor(minutes);
-    const s = Math.floor((minutes - m) * 60);
-    return m + ":" + String(s).padStart(2, "0");
-  }
+  /* ------------------------------------------------------------------ */
+  /* Records, poll, standings                                            */
+  /* ------------------------------------------------------------------ */
 
   function teamRecord(results, teamId, opts) {
     opts = opts || {};
@@ -388,39 +435,31 @@
     return { w, l };
   }
 
-  /** Power 4 conferences + Notre Dame get strong poll weight. */
   function isPowerOrND(t) {
     if (!t) return false;
-    if (t.id === "87") return true; // Notre Dame
+    if (String(t.id) === NOTRE_DAME) return true;
     return POWER4.has(String(t.conferenceId));
   }
 
   function confPrestige(t) {
     if (!t) return 0.4;
-    if (t.id === "87") return 1.0;
+    if (String(t.id) === NOTRE_DAME) return 1.0;
     if (POWER4.has(String(t.conferenceId))) return 1.0;
     if (G6.has(String(t.conferenceId))) return 0.55;
     return 0.45;
   }
 
   /**
-   * Sim Top 25 — retuned for committee-ish priorities:
-   * strong P4/ND records, quality wins, real SOS; dampened blowout margins.
-   *
-   * score =
-   *   winPct×26 + confStrength×20 + qualityWins×24 + SOS×16
-   *   + marginScore×6 + remainingOppStr×4 + apSeed×4
+   * Sim Top 25 — committee-ish: résumé over brand.
+   * Brand (AP seed) is only a tiebreaker-sized nudge.
    */
   function computeTop25(fbsIds, teams, results, schedules, currentWeek) {
     const playedOppRatings = {};
     const remaining = {};
     const regularish = results.filter((g) => !g.bowl || g.round === "conf-champ");
 
-    // Precompute records for quality-win opponent look-ups
     const recCache = {};
-    for (const id of fbsIds) {
-      recCache[id] = teamRecord(regularish, id);
-    }
+    for (const id of fbsIds) recCache[id] = teamRecord(regularish, id);
 
     for (const id of fbsIds) {
       playedOppRatings[id] = [];
@@ -449,28 +488,21 @@
       const rem = remaining[id];
       const remStr = rem.length ? rem.reduce((a, b) => a + b, 0) / rem.length / 100 : 0.55;
       const ap = t.apRank;
-      const apSeed = ap ? (26 - ap) / 25 : 0.15;
+      const apSeed = ap ? (26 - ap) / 25 : 0.12;
 
-      // Dampen margins: cupcake blowouts shouldn't dominate (cap ~±14, soft curve)
-      const marginScore = clamp((Math.tanh(avgMargin / 14) + 1) / 2, 0, 1);
+      const marginScore = clamp((Math.tanh(avgMargin / 16) + 1) / 2, 0, 1);
 
-      // Conference strength: conf win% × prestige (P4/ND ≫ G5)
       const conf = conferenceRecord(regularish, id, teams);
       const confGames = conf.w + conf.l;
       const confPct = confGames ? conf.w / confGames : winPct;
       const prestige = confPrestige(t);
-      // Partial-season conf schedule still counts; few conf games → blend toward winPct
       const confBlend = confGames >= 3 ? confPct : (confGames ? (confPct * confGames + winPct * (3 - confGames)) / 3 : winPct);
       const confStrength = confBlend * prestige;
-      // Undefeated / near-perfect P4 bonus
-      if (prestige >= 1.0 && games >= 8 && winPct >= 0.9) {
-        // small additive handled via confStrength bump below in score
-      }
 
-      // Quality wins: reward beating strong / P4 / winning opponents
       let qwRaw = 0;
       let qwCount = 0;
       let badLossPenalty = 0;
+      let bestWinOvr = 0;
       for (const g of regularish) {
         if (g.homeId !== id && g.awayId !== id) continue;
         const won = winnerId(g) === id;
@@ -483,53 +515,48 @@
         const oppOvr = (opp.overall || 50) / 100;
 
         if (won) {
-          let q = oppOvr * 0.85;
-          if (isPowerOrND(opp)) q += 0.22;
-          if ((opp.overall || 0) >= 88) q += 0.28;
-          else if ((opp.overall || 0) >= 80) q += 0.16;
+          let q = oppOvr * 0.9;
+          if (isPowerOrND(opp)) q += 0.24;
+          if ((opp.overall || 0) >= 88) q += 0.30;
+          else if ((opp.overall || 0) >= 80) q += 0.17;
           else if ((opp.overall || 0) >= 72) q += 0.06;
-          q += oppPct * 0.35;
-          // Top-tier win (e.g. OSU-caliber) lands hard
-          if ((opp.overall || 0) >= 88 && isPowerOrND(opp)) q += 0.18;
+          q += oppPct * 0.40;
+          if ((opp.overall || 0) >= 88 && isPowerOrND(opp)) q += 0.20;
           qwRaw += q;
           qwCount++;
+          bestWinOvr = Math.max(bestWinOvr, opp.overall || 0);
         } else {
-          // Losing to a weak non-P4 team hurts more than losing to elite
-          if (!isPowerOrND(opp) && (opp.overall || 50) < 68) badLossPenalty += 0.12;
-          else if (!isPowerOrND(opp) && oppPct < 0.4) badLossPenalty += 0.06;
+          if (!isPowerOrND(opp) && (opp.overall || 50) < 68) badLossPenalty += 0.14;
+          else if (!isPowerOrND(opp) && oppPct < 0.4) badLossPenalty += 0.07;
         }
       }
-      // Average quality × diminishing returns on volume, scale 0–1-ish
-      const qwAvg = qwCount ? qwRaw / Math.max(qwCount, 1) : 0;
-      const qwVolume = 1 - Math.exp(-(qwRaw) / 2.8);
-      const qualityWins = clamp(qwAvg * 0.45 + qwVolume * 0.55, 0, 1.15);
+      const qwAvg = qwCount ? qwRaw / qwCount : 0;
+      const qwVolume = 1 - Math.exp(-qwRaw / 2.6);
+      const qualityWins = clamp(qwAvg * 0.42 + qwVolume * 0.58, 0, 1.2);
 
-      const p4Hot = prestige >= 1.0 && games >= 9 && winPct >= 0.9 ? 3.5 : 0;
-      const p4Perfect = prestige >= 1.0 && games >= 9 && winPct >= 0.99 ? 2.5 : 0;
+      const p4Hot = prestige >= 1.0 && games >= 9 && winPct >= 0.9 ? 4.0 : 0;
+      const p4Perfect = prestige >= 1.0 && games >= 9 && winPct >= 0.99 ? 3.0 : 0;
+      // Reward elite wins even without a gaudy record (committee "eye test", lightly)
+      const eyeTest = bestWinOvr >= 88 ? 1.4 : bestWinOvr >= 82 ? 0.7 : 0;
+
+      // Résumé first: record dominates, quality wins are conditioned on winning,
+      // SOS is a nudge, and extra losses are taxed so 7–5 cannot outrank 9–3.
+      const resume = (winPct * 0.62 + qualityWins * 0.26 + sos * 0.12) * (0.80 + 0.20 * prestige);
+      const lossTax = Math.max(0, rec.l - 2) * 3.2;
 
       const score =
-        winPct * 26 +
-        confStrength * 20 +
-        qualityWins * 24 +
-        sos * 16 +
-        marginScore * 6 +
-        remStr * 4 +
-        apSeed * 4 +
+        resume * 100 +
+        confStrength * 4 +
+        marginScore * 3 +
+        remStr * 2 +
+        apSeed * 2 +
         p4Hot +
-        p4Perfect -
-        badLossPenalty * 8;
+        p4Perfect +
+        eyeTest -
+        badLossPenalty * 8 -
+        lossTax;
 
-      return {
-        id,
-        score,
-        rec,
-        winPct,
-        sos: sos * 100,
-        avgMargin,
-        confStrength,
-        qualityWins,
-        prestige,
-      };
+      return { id, score, rec, winPct, sos: sos * 100, avgMargin, confStrength, qualityWins, prestige };
     });
 
     scored.sort((a, b) => {
@@ -541,17 +568,33 @@
     return scored.map((row, i) => ({ rank: i + 1, ...row }));
   }
 
-  /**
-   * Aggregate season player stats from box-score leaders.
-   * Tracks games played (gp) and class year when present.
-   * FBS leaders are sorted by season totals (yards) with min-game / attempt qualifiers.
-   */
+  function conferenceStandings(confId, fbsIds, teams, results) {
+    return fbsIds
+      .map((id) => teams[id])
+      .filter((t) => t && t.conferenceId === confId)
+      .map((t) => {
+        const conf = conferenceRecord(results, t.id, teams);
+        const rec = teamRecord(results.filter((g) => !g.bowl), t.id);
+        return { team: t, conf, rec };
+      })
+      .sort((a, b) => {
+        const aw = a.conf.w + a.conf.l ? a.conf.w / (a.conf.w + a.conf.l) : 0;
+        const bw = b.conf.w + b.conf.l ? b.conf.w / (b.conf.w + b.conf.l) : 0;
+        if (bw !== aw) return bw - aw;
+        if (b.conf.w !== a.conf.w) return b.conf.w - a.conf.w;
+        if (b.rec.w !== a.rec.w) return b.rec.w - a.rec.w;
+        return b.rec.margin - a.rec.margin;
+      });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Season stats                                                        */
+  /* ------------------------------------------------------------------ */
+
   function accumulateSeasonStats(results, teamIds) {
     const byTeam = {};
     const ensure = (tid) => {
-      if (!byTeam[tid]) {
-        byTeam[tid] = { passing: {}, rushing: {}, receiving: {} };
-      }
+      if (!byTeam[tid]) byTeam[tid] = { passing: {}, rushing: {}, receiving: {} };
       return byTeam[tid];
     };
     const addPass = (bucket, p) => {
@@ -586,7 +629,6 @@
       row.td += p.td || 0;
       bucket[p.name] = row;
     };
-
     for (const g of results) {
       const sides = [
         { tid: g.homeId, leaders: g.homeLeaders },
@@ -609,6 +651,7 @@
         gp,
         ypg: gp ? row.yds / gp : 0,
         tdpg: gp ? row.td / gp : 0,
+        tpg: gp ? (row.tackles || 0) / gp : 0,
       };
     }
 
@@ -622,7 +665,6 @@
       return rows.reduce((m, r) => Math.max(m, r.gp || 0), 0);
     }
 
-    /** Min games so one-game flukes do not top boards; soft early in season. */
     function minGamesFor(rows) {
       const peak = maxGp(rows);
       if (peak >= 6) return 4;
@@ -637,29 +679,25 @@
         if (kind === "pass") return (p.att || 0) >= minG * 10;
         if (kind === "rush") return (p.att || 0) >= minG * 5;
         if (kind === "rec") return (p.rec || 0) >= minG * 2;
+        if (kind === "def") return (p.tackles || 0) >= minG * 2;
         return true;
       });
     }
 
     function leadersByTotals(map, kind) {
-      const all = toSorted(map, "yds");
+      const all = toSorted(map, kind === "def" ? "tackles" : "yds");
       return qualify(all, kind).sort(
-        (a, b) => (b.yds || 0) - (a.yds || 0) || (b.td || 0) - (a.td || 0) || (b.gp || 0) - (a.gp || 0)
+        (a, b) => ((b[kind === "def" ? "tackles" : "yds"] || 0) - (a[kind === "def" ? "tackles" : "yds"] || 0)) ||
+          (b.td || 0) - (a.td || 0) || (b.gp || 0) - (a.gp || 0)
       );
     }
 
     const fbsLeaders = { passing: {}, rushing: {}, receiving: {} };
     for (const tid of Object.keys(byTeam)) {
       const b = byTeam[tid];
-      Object.values(b.passing).forEach((p) => {
-        fbsLeaders.passing[p.name + "|" + tid] = { ...p, teamId: tid };
-      });
-      Object.values(b.rushing).forEach((p) => {
-        fbsLeaders.rushing[p.name + "|" + tid] = { ...p, teamId: tid };
-      });
-      Object.values(b.receiving).forEach((p) => {
-        fbsLeaders.receiving[p.name + "|" + tid] = { ...p, teamId: tid };
-      });
+      Object.values(b.passing).forEach((p) => { fbsLeaders.passing[p.name + "|" + tid] = { ...p, teamId: tid }; });
+      Object.values(b.rushing).forEach((p) => { fbsLeaders.rushing[p.name + "|" + tid] = { ...p, teamId: tid }; });
+      Object.values(b.receiving).forEach((p) => { fbsLeaders.receiving[p.name + "|" + tid] = { ...p, teamId: tid }; });
     }
 
     const passPool = Object.values(fbsLeaders.passing).map(withRates);
@@ -681,7 +719,6 @@
       teamLeaders(teamId) {
         const b = byTeam[teamId] || { passing: {}, rushing: {}, receiving: {} };
         return {
-          // Team view: season totals (yards), light floor so empty rows stay out
           passing: toSorted(b.passing, "yds").filter((p) => (p.att || 0) > 0),
           rushing: toSorted(b.rushing, "yds").filter((p) => (p.att || 0) > 0),
           receiving: toSorted(b.receiving, "yds").filter((p) => (p.rec || 0) > 0),
@@ -690,29 +727,53 @@
     };
   }
 
-  function conferenceStandings(confId, fbsIds, teams, results) {
-    return fbsIds
-      .map((id) => teams[id])
-      .filter((t) => t && t.conferenceId === confId)
-      .map((t) => {
-        const conf = conferenceRecord(results, t.id, teams);
-        const rec = teamRecord(results.filter((g) => !g.bowl), t.id);
-        return { team: t, conf, rec };
-      })
-      .sort((a, b) => {
-        const aw = a.conf.w + a.conf.l ? a.conf.w / (a.conf.w + a.conf.l) : 0;
-        const bw = b.conf.w + b.conf.l ? b.conf.w / (b.conf.w + b.conf.l) : 0;
-        if (bw !== aw) return bw - aw;
-        if (b.conf.w !== a.conf.w) return b.conf.w - a.conf.w;
-        if (b.rec.w !== a.rec.w) return b.rec.w - a.rec.w;
-        return b.rec.margin - a.rec.margin;
-      });
+  /** Team-level season totals (points, yards, allowed) for the stats screen. */
+  function teamSeasonTotals(results, teamId) {
+    const out = {
+      gp: 0, pf: 0, pa: 0, passYds: 0, rushYds: 0, totalYds: 0,
+      passYdsAllowed: 0, rushYdsAllowed: 0, totalYdsAllowed: 0,
+      passAtt: 0, completions: 0, rushAtt: 0, turnovers: 0, takeaways: 0,
+      sacks: 0, thirdDownConv: 0, thirdDownAtt: 0,
+    };
+    for (const g of results) {
+      if (g.homeId !== teamId && g.awayId !== teamId) continue;
+      const mine = g.homeId === teamId ? g.homeStats : g.awayStats;
+      const theirs = g.homeId === teamId ? g.awayStats : g.homeStats;
+      if (!mine || !theirs) continue;
+      out.gp += 1;
+      out.pf += g.homeId === teamId ? g.homeScore : g.awayScore;
+      out.pa += g.homeId === teamId ? g.awayScore : g.homeScore;
+      out.passYds += mine.passYds || 0;
+      out.rushYds += mine.rushYds || 0;
+      out.totalYds += mine.totalYds || 0;
+      out.passYdsAllowed += theirs.passYds || 0;
+      out.rushYdsAllowed += theirs.rushYds || 0;
+      out.totalYdsAllowed += theirs.totalYds || 0;
+      out.passAtt += mine.passAtt || 0;
+      out.completions += mine.completions || 0;
+      out.rushAtt += mine.rushAtt || 0;
+      out.turnovers += mine.turnovers || 0;
+      out.takeaways += theirs.turnovers || 0;
+      out.sacks += mine.sacks || 0;
+      out.thirdDownConv += mine.thirdDownConv || 0;
+      out.thirdDownAtt += mine.thirdDownAtt || 0;
+    }
+    const gp = out.gp || 1;
+    out.ppg = out.pf / gp;
+    out.papg = out.pa / gp;
+    out.ypg = out.totalYds / gp;
+    out.ypaAllowed = out.totalYdsAllowed / gp;
+    out.passYpg = out.passYds / gp;
+    out.rushYpg = out.rushYds / gp;
+    out.compPct = out.passAtt ? out.completions / out.passAtt : 0;
+    out.thirdPct = out.thirdDownAtt ? out.thirdDownConv / out.thirdDownAtt : 0;
+    return out;
   }
 
-  /**
-   * Build conference championship slate: #1 vs #2 by conference standings
-   * for every conference with ≥ 4 teams (skip Independents).
-   */
+  /* ------------------------------------------------------------------ */
+  /* Postseason                                                          */
+  /* ------------------------------------------------------------------ */
+
   function buildConferenceChampionships(fbsIds, teams, results, conferences) {
     const games = [];
     for (const conf of conferences) {
@@ -736,63 +797,197 @@
   }
 
   /**
-   * 2026 CFP selection (simplified to match real format):
-   * Auto bids: ACC / Big Ten / Big 12 / SEC champions + highest-ranked G6 team
-   *            (G6 auto bid is best-ranked team from G6 conferences, champ or not).
-   * At-large: next highest-ranked teams to fill 12.
-   * Seeds 1–4 by ranking get first-round byes.
-   * First round: 5v12, 6v11, 7v10, 8v9 (higher seed home).
+   * 2026–27 CFP selection:
+   *  - Auto bids: ACC / Big Ten / Big 12 / SEC champions + best-ranked G6 team
+   *  - At-large: next highest-ranked teams to fill 12
+   *  - Seeds 1–4: the four highest-ranked CONFERENCE CHAMPIONS (real rule)
+   *  - First round: 5v12, 6v11, 7v10, 8v9 (higher seed hosts)
    */
   function selectCfpField(ranked, teams, conferenceChamps) {
     const byId = {};
     ranked.forEach((r) => { byId[r.id] = r; });
+    const rankOf = (id) => (byId[id] ? byId[id].rank : 99);
 
-    const field = [];
-    const used = new Set();
-
-    function add(id, autoBid, reason) {
-      if (!id || used.has(id)) return false;
-      used.add(id);
-      field.push({
-        teamId: id,
-        autoBid: !!autoBid,
-        reason: reason || (autoBid ? "auto" : "at-large"),
-        rank: byId[id] ? byId[id].rank : 99,
-      });
-      return true;
-    }
-
-    // Power 4 conference champions
+    const champIds = [];
     for (const confId of ["1", "5", "4", "8"]) {
-      const champ = conferenceChamps[confId];
-      if (champ) add(champ, true, "P4 champion");
+      const id = conferenceChamps[confId];
+      if (id && !champIds.includes(id)) champIds.push(id);
+    }
+    const g6Best = ranked.find((r) => teams[r.id] && G6.has(String(teams[r.id].conferenceId)));
+    if (g6Best && !champIds.includes(g6Best.id)) champIds.push(g6Best.id);
+
+    champIds.sort((a, b) => rankOf(a) - rankOf(b));
+    const used = new Set();
+    const field = [];
+
+    // Top four conference champions get the byes (1–4)
+    for (const id of champIds.slice(0, 4)) {
+      if (used.has(id)) continue;
+      used.add(id);
+      field.push({ teamId: id, autoBid: true, reason: "Conference champion", rank: rankOf(id) });
     }
 
-    // Highest-ranked G6 team (any G6 school)
-    const g6Best = ranked.find((r) => G6.has(teams[r.id].conferenceId));
-    if (g6Best) add(g6Best.id, true, "G6 auto bid");
-
-    // At-large fill to 12 (includes Notre Dame / independents / remaining P4 / G6)
+    // Remaining champs (5th, if any) plus at-large by poll, seeds 5–12
+    const pool = [];
+    champIds.slice(4).forEach((id) => {
+      if (!used.has(id)) pool.push({ teamId: id, autoBid: true, reason: "Conference champion", rank: rankOf(id) });
+    });
     for (const r of ranked) {
+      if (field.length + pool.length >= 12) break;
+      if (used.has(r.id)) continue;
+      if (pool.some((p) => p.teamId === r.id)) continue;
+      pool.push({ teamId: r.id, autoBid: false, reason: "At-large", rank: r.rank });
+    }
+    pool.sort((a, b) => a.rank - b.rank);
+    for (const p of pool) {
       if (field.length >= 12) break;
-      add(r.id, false, "at-large");
+      if (used.has(p.teamId)) continue;
+      used.add(p.teamId);
+      field.push(p);
     }
 
-    // Seed by ranking (committee proxy = sim poll)
-    field.sort((a, b) => a.rank - b.rank);
     field.forEach((f, i) => { f.seed = i + 1; });
     return field;
   }
 
   function winnerId(box) {
-    return box.homeScore > box.awayScore ? box.homeId : box.awayId;
+    if (!box) return null;
+    if (box.homeScore > box.awayScore) return box.homeId;
+    if (box.awayScore > box.homeScore) return box.awayId;
+    return null;
   }
 
   /**
-   * Build full postseason package after regular season (+ optional conf champs already simmed).
-   * conferenceChamps: { confId: teamId }
-   * Returns { field, firstRound, bowls, quartersMeta, semisMeta, championshipMeta }
+   * Bowl pool with approximate real tie-ins. Order = selection order.
+   * `ties` are conference ids; a bowl will try those first, then fall back
+   * to any available team from a different conference.
    */
+  const BOWL_POOL = [
+    { id: "citrus", name: "Citrus Bowl", ties: ["5", "8"] },
+    { id: "reliaquest", name: "ReliaQuest Bowl", ties: ["8", "5"] },
+    { id: "alamo", name: "Alamo Bowl", ties: ["4", "9"] },
+    { id: "holiday", name: "Holiday Bowl", ties: ["1", "9"] },
+    { id: "texas", name: "Texas Bowl", ties: ["8", "4"] },
+    { id: "gator", name: "Gator Bowl", ties: ["8", "1"] },
+    { id: "music-city", name: "Music City Bowl", ties: ["8", "5"] },
+    { id: "las-vegas", name: "Las Vegas Bowl", ties: ["5", "9"] },
+    { id: "sun", name: "Sun Bowl", ties: ["1", "9"] },
+    { id: "liberty", name: "Liberty Bowl", ties: ["8", "4"] },
+    { id: "dukes-mayo", name: "Duke's Mayo Bowl", ties: ["1", "5"] },
+    { id: "fenway", name: "Fenway Bowl", ties: ["1", "151"] },
+    { id: "independence", name: "Independence Bowl", ties: ["4", "8"] },
+    { id: "military", name: "Military Bowl", ties: ["1", "151"] },
+    { id: "pinstripe", name: "Pinstripe Bowl", ties: ["5", "1"] },
+    { id: "pop-tarts", name: "Pop-Tarts Bowl", ties: ["4", "1"] },
+    { id: "armed-forces", name: "Armed Forces Bowl", ties: ["4", "17"] },
+    { id: "birmingham", name: "Birmingham Bowl", ties: ["8", "151"] },
+    { id: "hawaii", name: "Hawaiʻi Bowl", ties: ["17", "151"] },
+    { id: "new-mexico", name: "New Mexico Bowl", ties: ["17", "12"] },
+    { id: "myrtle-beach", name: "Myrtle Beach Bowl", ties: ["37", "15"] },
+    { id: "boca-raton", name: "Boca Raton Bowl", ties: ["151", "12"] },
+    { id: "cure", name: "Cure Bowl", ties: ["37", "15"] },
+    { id: "68-ventures", name: "68 Ventures Bowl", ties: ["37", "15"] },
+    { id: "gasparilla", name: "Gasparilla Bowl", ties: ["8", "1"] },
+    { id: "first-responder", name: "First Responder Bowl", ties: ["12", "17"] },
+    { id: "frisco", name: "Frisco Bowl", ties: ["151", "37"] },
+    { id: "camellia", name: "Camellia Bowl", ties: ["37", "15"] },
+    { id: "arizona", name: "Arizona Bowl", ties: ["17", "15"] },
+    { id: "potato", name: "Famous Idaho Potato Bowl", ties: ["15", "17"] },
+    { id: "bahamas", name: "Bahamas Bowl", ties: ["12", "15"] },
+    { id: "detroit", name: "Quick Lane Bowl", ties: ["15", "5"] },
+    { id: "gameabove", name: "GameAbove Sports Bowl", ties: ["15", "151"] },
+    { id: "salute", name: "Salute to Veterans Bowl", ties: ["37", "12"] },
+    { id: "new-orleans", name: "New Orleans Bowl", ties: ["37", "12"] },
+    { id: "liberty-2", name: "Liberty Stadium Bowl", ties: ["12", "37"] },
+    { id: "orange-blossom", name: "Orange Blossom Bowl", ties: ["151", "37"] },
+    { id: "all-american", name: "All-American Bowl", ties: ["1", "151"] },
+    { id: "springs", name: "Colorado Springs Bowl", ties: ["17", "12"] },
+    { id: "gateway", name: "Gateway Bowl", ties: ["4", "17"] },
+    { id: "at-large-1", name: "Independence Hall Classic", ties: [] },
+    { id: "at-large-2", name: "Bluebonnet Classic", ties: [] },
+  ];
+
+  function buildBowls(eligibleRanked, teams, results, pool) {
+    const bowls = [];
+    const used = new Set();
+    const playedPairs = new Set();
+    for (const g of results) {
+      if (g.round || g.bowl) continue;
+      const a = String(g.homeId);
+      const b = String(g.awayId);
+      playedPairs.add(a < b ? a + "|" + b : b + "|" + a);
+    }
+    const byId = {};
+    eligibleRanked.forEach((r) => { byId[r.id] = r; });
+
+    const confOf = (id) => String((teams[id] || {}).conferenceId || "");
+    const available = () => eligibleRanked.filter((r) => !used.has(r.id));
+    const rematch = (a, b) => {
+      const x = String(a);
+      const y = String(b);
+      return playedPairs.has(x < y ? x + "|" + y : y + "|" + x);
+    };
+
+    function pick(confId, opponentId) {
+      const list = available();
+      const oppConf = opponentId ? confOf(opponentId) : null;
+      const ok = (r) =>
+        !rematch(r.id, opponentId) &&
+        confOf(r.id) !== oppConf &&
+        (!confId || confOf(r.id) === String(confId));
+      const poolList = list.filter(ok);
+      if (poolList.length) return poolList[0]; // ranked by poll order
+      return null;
+    }
+
+    for (const def of pool) {
+      if (used.size >= eligibleRanked.length) break;
+      let home = null;
+      let away = null;
+      const ties = def.ties || [];
+      if (ties.length >= 2) {
+        home = pick(ties[0], null);
+        if (home) away = pick(ties[1], home.id);
+        if (!away) {
+          home = null;
+          away = null;
+        }
+      }
+      if (!home || !away) {
+        // At-large fallback: best available vs next best from another conference
+        const list = available();
+        for (let i = 0; i < list.length && !home; i++) {
+          for (let j = i + 1; j < list.length; j++) {
+            if (confOf(list[i].id) === confOf(list[j].id)) continue;
+            if (rematch(list[i].id, list[j].id)) continue;
+            home = list[i];
+            away = list[j];
+            break;
+          }
+        }
+      }
+      if (!home || !away) {
+        home = null;
+        away = null;
+        continue;
+      }
+      if (!home || !away) continue;
+      used.add(home.id);
+      used.add(away.id);
+      bowls.push({
+        eventId: "bowl-" + def.id,
+        round: "bowl",
+        label: def.name,
+        bowl: def.name,
+        homeId: home.id,
+        awayId: away.id,
+        neutralSite: true,
+        week: "BOWL",
+      });
+    }
+    return { bowls, leftOut: eligibleRanked.filter((r) => !used.has(r.id)).map((r) => r.id) };
+  }
+
   function buildPostseason(ranked, teams, conferenceChamps, postseasonMeta, results) {
     const field = selectCfpField(ranked, teams, conferenceChamps);
     const seedMap = {};
@@ -816,9 +1011,7 @@
       week: "PS1",
     }));
 
-    const cfpBowls = (postseasonMeta.cfpBowls || []).slice();
-    // Quarters: winners of first round vs seeds 1-4
-    // Bracket: 1 vs winner(8/9), 4 vs winner(5/12), 2 vs winner(7/10), 3 vs winner(6/11)
+    const cfpBowls = (postseasonMeta && postseasonMeta.cfpBowls) || [];
     const quarterSlots = [
       { eventId: "cfp-qf-1", byeSeed: 1, fromGame: "cfp-r1-8-9", bowl: cfpBowls[0] },
       { eventId: "cfp-qf-2", byeSeed: 4, fromGame: "cfp-r1-5-12", bowl: cfpBowls[1] },
@@ -826,45 +1019,28 @@
       { eventId: "cfp-qf-4", byeSeed: 3, fromGame: "cfp-r1-6-11", bowl: cfpBowls[3] },
     ];
 
-    const otherBowlDefs = postseasonMeta.otherBowls || [];
     const cfpIds = new Set(field.map((f) => f.teamId));
-    // Bowl-eligible: FBS, ≥ 6 wins, not in CFP
-    const eligible = ranked
-      .filter((r) => {
-        if (cfpIds.has(r.id)) return false;
-        const rec = teamRecord(results.filter((g) => !g.bowl || g.round === "conf-champ"), r.id);
-        return rec.w >= 6;
-      })
-      .map((r) => r.id);
-
-    const bowls = [];
-    for (let i = 0; i + 1 < eligible.length && bowls.length < otherBowlDefs.length; i += 2) {
-      const def = otherBowlDefs[bowls.length];
-      bowls.push({
-        eventId: "bowl-" + def.id,
-        round: "bowl",
-        label: def.name,
-        bowl: def.name,
-        homeId: eligible[i],
-        awayId: eligible[i + 1],
-        neutralSite: true,
-        week: "BOWL",
-      });
-    }
+    const eligible = ranked.filter((r) => {
+      if (cfpIds.has(r.id)) return false;
+      const rec = teamRecord(results.filter((g) => !g.bowl || g.round === "conf-champ"), r.id);
+      return rec.w >= 6;
+    });
+    const bowlResult = buildBowls(eligible, teams, results, BOWL_POOL);
 
     return {
       field,
       firstRound,
       quarterSlots,
-      bowls,
+      bowls: bowlResult.bowls,
+      bowlsLeftOut: bowlResult.leftOut,
       cfpBowlNames: cfpBowls.map((b) => b.name),
       semiBowlNames: [cfpBowls[4] ? cfpBowls[4].name : "Rose Bowl", cfpBowls[5] ? cfpBowls[5].name : "Sugar Bowl"],
-      championshipName: (postseasonMeta.championship && postseasonMeta.championship.name) || "CFP National Championship",
+      championshipName: (postseasonMeta && postseasonMeta.championship && postseasonMeta.championship.name) || "CFP National Championship",
     };
   }
 
   function buildQuarterfinals(pkg, resultsById, seedMap) {
-    return pkg.quarterSlots.map((slot, idx) => {
+    return pkg.quarterSlots.map((slot) => {
       const fr = resultsById[slot.fromGame];
       const opp = fr ? winnerId(fr) : null;
       const bye = seedMap[slot.byeSeed];
@@ -883,7 +1059,6 @@
   }
 
   function buildSemifinals(qfResults, pkg) {
-    // Pair QF winners: qf-1 vs qf-2, qf-3 vs qf-4
     const order = ["cfp-qf-1", "cfp-qf-2", "cfp-qf-3", "cfp-qf-4"];
     const winners = order.map((id) => {
       const box = qfResults[id];
@@ -935,20 +1110,16 @@
     const pollRow = ranked.find((r) => r.id === teamId);
     const finalRank = pollRow && pollRow.rank <= 25 ? pollRow.rank : null;
 
-    // Find postseason outcome
     let bowlResult = "Did not bowl";
     const myPost = results.filter(
-      (g) =>
-        (g.homeId === teamId || g.awayId === teamId) &&
-        (g.bowl || (g.round && g.round !== "conf-champ"))
+      (g) => (g.homeId === teamId || g.awayId === teamId) && (g.bowl || (g.round && g.round !== "conf-champ"))
     );
     const confChampGame = results.find(
       (g) => g.round === "conf-champ" && (g.homeId === teamId || g.awayId === teamId)
     );
     let confChampNote = null;
     if (confChampGame) {
-      const won = winnerId(confChampGame) === teamId;
-      confChampNote = won ? "Won conference championship" : "Lost conference championship";
+      confChampNote = winnerId(confChampGame) === teamId ? "Won conference championship" : "Lost conference championship";
     }
 
     if (myPost.length) {
@@ -958,14 +1129,12 @@
       if (last.round === "cfp-championship") {
         bowlResult = won ? "Won CFP National Championship" : "Lost CFP National Championship";
       } else if (last.round && String(last.round).startsWith("cfp")) {
-        bowlResult = won ? "Won " + name : "Lost " + name;
-        // If they won a round but didn't play further, still show last game
+        bowlResult = (won ? "Won " : "Lost ") + name;
       } else {
-        bowlResult = won ? "Won " + name : "Lost " + name;
+        bowlResult = (won ? "Won " : "Lost ") + name;
       }
     }
 
-    // Best win: highest-ranked opponent defeated (by final poll)
     let bestWin = null;
     for (const g of results) {
       if (g.homeId !== teamId && g.awayId !== teamId) continue;
@@ -974,7 +1143,11 @@
       const oppRank = ranked.find((r) => r.id === oppId);
       if (!oppRank) continue;
       if (!bestWin || oppRank.rank < bestWin.rank) {
-        bestWin = { rank: oppRank.rank, name: teams[oppId].shortName || teams[oppId].name, score: (g.homeId === teamId ? g.homeScore : g.awayScore) + "-" + (g.homeId === teamId ? g.awayScore : g.homeScore) };
+        bestWin = {
+          rank: oppRank.rank,
+          name: teams[oppId].shortName || teams[oppId].name,
+          score: (g.homeId === teamId ? g.homeScore : g.awayScore) + "-" + (g.homeId === teamId ? g.awayScore : g.homeScore),
+        };
       }
     }
 
@@ -999,15 +1172,14 @@
     };
   }
 
-
   /* ------------------------------------------------------------------ */
   /* Multi-year schedule generation (season 2+)                          */
   /* ------------------------------------------------------------------ */
 
-  /** Target conference games per team from real 2026 slate modes. */
+  /** Target conference games per team. ACC has 17 teams, so 8 is the max even split. */
   const CONF_GAME_TARGETS = {
     "151": 8, // American
-    "1": 9,   // ACC
+    "1": 8,   // ACC (17 teams → 8 each)
     "4": 9,   // Big 12
     "5": 9,   // Big Ten
     "12": 8,  // CUSA
@@ -1021,11 +1193,6 @@
 
   const TOTAL_GAMES_TARGET = 12;
 
-  /**
-   * Protected rivalry pairs (shortName aliases). Applied when both teams exist.
-   * Same-conference rivals count toward conf games; cross-conf count as non-conf.
-   * `neutral: true` → neutral-site game.
-   */
   const RIVALRY_DEFS = [
     { a: "Michigan", b: "Ohio State" },
     { a: "Alabama", b: "Auburn" },
@@ -1060,7 +1227,6 @@
     { a: "BYU", b: "Utah" },
     { a: "Utah", b: "Colorado" },
     { a: "Arizona", b: "Arizona St" },
-    { a: "Arizona", b: "Arizona State" },
     { a: "Kansas", b: "Kansas State" },
     { a: "Missouri", b: "Kansas" },
     { a: "Baylor", b: "TCU" },
@@ -1090,6 +1256,34 @@
     { a: "Boston College", b: "Syracuse" },
     { a: "Rutgers", b: "Maryland" },
     { a: "UConn", b: "UCF" },
+    { a: "Troy", b: "South Alabama" },
+    { a: "Appalachian St", b: "Georgia Southern" },
+    { a: "Louisiana", b: "Louisiana Monroe" },
+    { a: "Miami (OH)", b: "Ohio" },
+    { a: "Toledo", b: "Bowling Green" },
+    { a: "Western Michigan", b: "Central Michigan" },
+    { a: "Colorado St", b: "Wyoming" },
+    { a: "San Diego St", b: "Fresno St" },
+    { a: "San Jose St", b: "Fresno St" },
+    { a: "Utah State", b: "BYU" },
+    { a: "New Mexico", b: "New Mexico St" },
+    { a: "UTEP", b: "New Mexico St" },
+    { a: "Middle Tennessee", b: "Western Kentucky" },
+    { a: "Rice", b: "Houston" },
+    { a: "Tulsa", b: "SMU" },
+    { a: "East Carolina", b: "NC State" },
+    { a: "South Florida", b: "UCF" },
+    { a: "Temple", b: "Navy" },
+    { a: "Akron", b: "Kent State" },
+    { a: "Buffalo", b: "UMass" },
+    { a: "Old Dominion", b: "James Madison" },
+    { a: "Marshall", b: "West Virginia" },
+    { a: "Liberty", b: "James Madison" },
+    { a: "Jacksonville St", b: "Troy" },
+    { a: "Sam Houston", b: "Texas State" },
+    { a: "Kennesaw St", b: "Georgia State" },
+    { a: "Delaware", b: "Temple" },
+    { a: "Missouri State", b: "Arkansas State" },
   ];
 
   const NAME_ALIASES = {
@@ -1103,6 +1297,8 @@
     "kansas state": ["Kansas State", "Kansas St"],
     "florida atlantic": ["Florida Atlantic", "FAU"],
     "cal": ["California", "Cal"],
+    "miami (oh)": ["Miami (OH)", "Miami OH", "Miami (Ohio)"],
+    "miami (fl)": ["Miami", "Miami (FL)"],
   };
 
   function buildNameIndex(teams, fbsIds) {
@@ -1127,7 +1323,6 @@
       const hit = nameIndex[String(a).toLowerCase()];
       if (hit) return hit;
     }
-    // partial shortName match
     for (const [k, id] of Object.entries(nameIndex)) {
       if (k === key || k.startsWith(key + " ") || key.startsWith(k + " ")) return id;
     }
@@ -1140,324 +1335,293 @@
 
   /**
    * Generate a full FBS regular-season slate for `year`.
-   * Season 1 uses ESPN data; later seasons call this.
+   * - Correct conference-game targets per conference
+   * - One FCS tune-up for most teams
+   * - Conflict-free weeks (maximal matching per week, restarts if needed)
+   * - 12 games per team, no duplicate opponents
    */
   function generateSeasonSchedule(opts) {
     const teams = opts.teams;
     const fbsIds = opts.fbsTeamIds.slice();
     const year = opts.year || 2027;
-    const seed = opts.seasonSeed != null ? opts.seasonSeed : hashSeed(String(year));
-    const rng = mulberry32(seed >>> 0);
-    const nameIndex = buildNameIndex(teams, fbsIds);
+    const baseSeed = opts.seasonSeed != null ? opts.seasonSeed : hashSeed(String(year));
     const fbsSet = new Set(fbsIds);
+    const nameIndex = buildNameIndex(teams, fbsIds);
 
-    const fcsPool = Object.keys(teams).filter((id) => !fbsSet.has(id));
-    // shuffle FCS pool
-    for (let i = fcsPool.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      const tmp = fcsPool[i];
-      fcsPool[i] = fcsPool[j];
-      fcsPool[j] = tmp;
-    }
-    let fcsCursor = 0;
+    const fcsPoolAll = Object.keys(teams).filter((id) => !fbsSet.has(id));
 
-    // Per-team bookkeeping
-    const confNeed = {};
-    const totalNeed = {};
-    const opponents = {}; // tid -> Set
-    const homeCount = {};
-    const awayCount = {};
-    for (const id of fbsIds) {
-      const confId = teams[id].conferenceId;
-      confNeed[id] = CONF_GAME_TARGETS[confId] != null ? CONF_GAME_TARGETS[confId] : 8;
-      totalNeed[id] = TOTAL_GAMES_TARGET;
-      opponents[id] = new Set();
-      homeCount[id] = 0;
-      awayCount[id] = 0;
-    }
-
-    /** Raw edges before week assignment: { homeId, awayId, neutralSite, isConf, isRivalry } */
-    const edges = [];
-    const edgeSet = new Set();
-
-    function isFbs(id) {
-      return fbsSet.has(id);
-    }
-
-    function canPair(a, b, asConf) {
-      if (a === b) return false;
-      const aF = isFbs(a);
-      const bF = isFbs(b);
-      if (!aF && !bF) return false;
-      if (aF && opponents[a].has(b)) return false;
-      if (bF && opponents[b].has(a)) return false;
-      if (aF && totalNeed[a] <= 0) return false;
-      if (bF && totalNeed[b] <= 0) return false;
-      if (asConf) {
-        if (!aF || !bF) return false;
-        if (confNeed[a] <= 0 || confNeed[b] <= 0) return false;
-      }
-      return true;
-    }
-
-    function addEdge(homeId, awayId, meta) {
-      const a = homeId;
-      const b = awayId;
-      const key = pairKey(a, b);
-      if (edgeSet.has(key)) return false;
-      if (!canPair(a, b, meta.isConf)) return false;
-      edgeSet.add(key);
-      if (isFbs(a)) {
-        opponents[a].add(b);
-        totalNeed[a]--;
-        if (meta.isConf) confNeed[a]--;
-        if (!meta.neutralSite) homeCount[a]++;
-      }
-      if (isFbs(b)) {
-        opponents[b].add(a);
-        totalNeed[b]--;
-        if (meta.isConf) confNeed[b]--;
-        if (!meta.neutralSite) awayCount[b]++;
-      }
-      edges.push({
-        homeId,
-        awayId,
-        neutralSite: !!meta.neutralSite,
-        isConf: !!meta.isConf,
-        isRivalry: !!meta.isRivalry,
-      });
-      return true;
-    }
-
-    function pickHome(a, b, preferNeutral) {
-      if (preferNeutral) return { homeId: a, awayId: b, neutralSite: true };
-      // Balance home/away; flip by year seed for variety
-      const aHomeBias = homeCount[a] - awayCount[a];
-      const bHomeBias = homeCount[b] - awayCount[b];
-      let aHome;
-      if (aHomeBias < bHomeBias - 0.5) aHome = true;
-      else if (bHomeBias < aHomeBias - 0.5) aHome = false;
-      else aHome = (hashSeed(pairKey(a, b) + "|" + year) % 2) === 0;
-      return aHome
-        ? { homeId: a, awayId: b, neutralSite: false }
-        : { homeId: b, awayId: a, neutralSite: false };
-    }
-
-    // 1) Same-conference protected rivalries first (count toward conf games)
-    const crossConfRivalries = [];
-    for (const def of RIVALRY_DEFS) {
-      const a = resolveTeamId(nameIndex, def.a);
-      const b = resolveTeamId(nameIndex, def.b);
-      if (!a || !b || a === b) continue;
-      if (!fbsSet.has(a) || !fbsSet.has(b)) continue;
-      const sameConf =
-        teams[a].conferenceId === teams[b].conferenceId &&
-        teams[a].conferenceId !== "18";
-      if (!sameConf) {
-        crossConfRivalries.push({ a, b, neutral: !!def.neutral });
-        continue;
-      }
-      const ha = pickHome(a, b, !!def.neutral);
-      addEdge(ha.homeId, ha.awayId, {
-        isConf: true,
-        isRivalry: true,
-        neutralSite: ha.neutralSite || !!def.neutral,
-      });
-    }
-
-    // 2) Conference games — repeated greedy passes by remaining need
-    const byConf = {};
-    for (const id of fbsIds) {
-      const c = teams[id].conferenceId;
-      if (c === "18") continue;
-      if (!byConf[c]) byConf[c] = [];
-      byConf[c].push(id);
-    }
-
-    for (const confId of Object.keys(byConf)) {
-      const members = byConf[confId];
-      const n = members.length;
-      const target = CONF_GAME_TARGETS[confId] != null ? CONF_GAME_TARGETS[confId] : 8;
-      const hardMax = Math.min(n - 1, target + 2); // soft overflow so needy teams are not stranded
-
-      // Track conf games placed (rivalries already counted via confNeed deltas)
-      const confHave = {};
-      for (const id of members) {
-        confHave[id] = target - (confNeed[id] || 0);
+    function attempt(run) {
+      const rng = mulberry32((baseSeed + run * 7919) >>> 0);
+      const confNeed = {};
+      const totalNeed = {};
+      const opponents = {};
+      const homeCount = {};
+      const awayCount = {};
+      for (const id of fbsIds) {
+        confNeed[id] = CONF_GAME_TARGETS[teams[id].conferenceId] != null ? CONF_GAME_TARGETS[teams[id].conferenceId] : 8;
+        totalNeed[id] = TOTAL_GAMES_TARGET;
+        opponents[id] = new Set();
+        homeCount[id] = 0;
+        awayCount[id] = 0;
       }
 
-      for (let pass = 0; pass < 60; pass++) {
-        const needy = members
-          .filter((id) => (confHave[id] || 0) < target && (totalNeed[id] || 0) > 0)
-          .sort((a, b) => (confHave[a] || 0) - (confHave[b] || 0) || rng() - 0.5);
-        if (!needy.length) break;
-        let progress = false;
-        for (const a of needy) {
-          const partners = members
-            .filter(
-              (b) =>
-                b !== a &&
-                !opponents[a].has(b) &&
-                (totalNeed[b] || 0) > 0 &&
-                (confHave[b] || 0) < hardMax
-            )
-            .sort((x, y) => (confHave[x] || 0) - (confHave[y] || 0) || rng() - 0.5);
-          for (const b of partners) {
-            // Temporarily allow addEdge even if confNeed[b] is 0 by bumping confNeed
-            const bumpedA = confNeed[a] <= 0;
-            const bumpedB = confNeed[b] <= 0;
-            if (bumpedA) confNeed[a] = 1;
-            if (bumpedB) confNeed[b] = 1;
-            const ha = pickHome(a, b, false);
-            const ok = addEdge(ha.homeId, ha.awayId, { isConf: true, isRivalry: false, neutralSite: false });
-            if (!ok) {
-              if (bumpedA) confNeed[a] = 0;
-              if (bumpedB) confNeed[b] = 0;
-              continue;
-            }
-            confHave[a] = (confHave[a] || 0) + 1;
-            confHave[b] = (confHave[b] || 0) + 1;
-            progress = true;
-            break;
-          }
-          if (progress) break;
+      const edges = [];
+      const edgeSet = new Set();
+      function canPair(a, b) {
+        if (a === b) return false;
+        if (opponents[a] && opponents[a].has(b)) return false;
+        if (opponents[b] && opponents[b].has(a)) return false;
+        return true;
+      }
+      function pickHome(a, b, neutral) {
+        if (neutral) return { homeId: a, awayId: b, neutralSite: true };
+        const aBias = homeCount[a] - awayCount[a];
+        const bBias = homeCount[b] - awayCount[b];
+        let aHome;
+        if (aBias < bBias - 0.5) aHome = true;
+        else if (bBias < aBias - 0.5) aHome = false;
+        else aHome = (hashSeed(pairKey(a, b) + "|" + year + "|" + run) % 2) === 0;
+        return aHome ? { homeId: a, awayId: b, neutralSite: false } : { homeId: b, awayId: a, neutralSite: false };
+      }
+      function addEdge(homeId, awayId, meta) {
+        const key = pairKey(homeId, awayId);
+        const homeFbs = Object.prototype.hasOwnProperty.call(totalNeed, homeId);
+        const awayFbs = Object.prototype.hasOwnProperty.call(totalNeed, awayId);
+        if (edgeSet.has(key)) return false;
+        if (!canPair(homeId, awayId)) return false;
+        if (meta.isConf) {
+          if (!homeFbs || !awayFbs) return false;
+          if (confNeed[homeId] <= 0 || confNeed[awayId] <= 0) return false;
+          if (totalNeed[homeId] <= 0 || totalNeed[awayId] <= 0) return false;
+          confNeed[homeId]--;
+          confNeed[awayId]--;
         }
-        if (!progress) break;
-      }
-    }
-
-    // 3) Cross-conference protected rivalries
-    for (const r of crossConfRivalries) {
-      const ha = pickHome(r.a, r.b, r.neutral);
-      addEdge(ha.homeId, ha.awayId, {
-        isConf: false,
-        isRivalry: true,
-        neutralSite: ha.neutralSite || r.neutral,
-      });
-    }
-
-    // 4) Non-conference fill (FBS + occasional FCS)
-    function remainingList() {
-      return fbsIds.filter((id) => totalNeed[id] > 0).sort((a, b) => totalNeed[b] - totalNeed[a]);
-    }
-
-    let guard = 0;
-    while (guard++ < 8000) {
-      const needers = remainingList();
-      if (!needers.length) break;
-      let placed = false;
-      for (const a of needers) {
-        if (totalNeed[a] <= 0) continue;
-        const cands = fbsIds.filter(
-          (b) =>
-            b !== a &&
-            totalNeed[b] > 0 &&
-            !opponents[a].has(b) &&
-            (teams[a].conferenceId === "18" ||
-              teams[b].conferenceId === "18" ||
-              teams[a].conferenceId !== teams[b].conferenceId)
-        );
-        for (let i = cands.length - 1; i > 0; i--) {
-          const j = Math.floor(rng() * (i + 1));
-          const tmp = cands[i];
-          cands[i] = cands[j];
-          cands[j] = tmp;
+        if ((homeFbs && totalNeed[homeId] <= 0) || (awayFbs && totalNeed[awayId] <= 0)) return false;
+        if (homeFbs) totalNeed[homeId]--;
+        if (awayFbs) totalNeed[awayId]--;
+        edgeSet.add(key);
+        if (homeFbs) opponents[homeId].add(awayId);
+        if (awayFbs) opponents[awayId].add(homeId);
+        if (!meta.neutralSite) {
+          if (homeFbs) homeCount[homeId]++;
+          if (awayFbs) awayCount[awayId]++;
         }
-        cands.sort((x, y) => {
-          const dx = Math.abs((teams[x].overall || 60) - (teams[a].overall || 60));
-          const dy = Math.abs((teams[y].overall || 60) - (teams[a].overall || 60));
-          return dx - dy;
+        edges.push({
+          homeId,
+          awayId,
+          neutralSite: !!meta.neutralSite,
+          isConf: !!meta.isConf,
+          isRivalry: !!meta.isRivalry,
         });
-        for (const b of cands.slice(0, 32)) {
-          const ha = pickHome(a, b, false);
-          if (addEdge(ha.homeId, ha.awayId, { isConf: false, isRivalry: false, neutralSite: false })) {
-            placed = true;
-            break;
+        return true;
+      }
+
+      // 1) Protected rivalries
+      const crossConfRivalries = [];
+      const seenPairs = new Set();
+      for (const def of RIVALRY_DEFS) {
+        const a = resolveTeamId(nameIndex, def.a);
+        const b = resolveTeamId(nameIndex, def.b);
+        if (!a || !b || a === b || !fbsSet.has(a) || !fbsSet.has(b)) continue;
+        const key = pairKey(a, b);
+        if (seenPairs.has(key)) continue;
+        seenPairs.add(key);
+        const sameConf = teams[a].conferenceId === teams[b].conferenceId && teams[a].conferenceId !== INDEPENDENT;
+        if (!sameConf) {
+          crossConfRivalries.push({ a, b, neutral: !!def.neutral });
+          continue;
+        }
+        const ha = pickHome(a, b, !!def.neutral);
+        addEdge(ha.homeId, ha.awayId, { isConf: true, isRivalry: true, neutralSite: ha.neutralSite || !!def.neutral });
+      }
+
+      // 2) Conference games — greedy by greatest remaining need
+      const byConf = {};
+      for (const id of fbsIds) {
+        const c = teams[id].conferenceId;
+        if (c === INDEPENDENT) continue;
+        if (!byConf[c]) byConf[c] = [];
+        byConf[c].push(id);
+      }
+      for (const confId of Object.keys(byConf)) {
+        const members = byConf[confId];
+        const target = CONF_GAME_TARGETS[confId] != null ? CONF_GAME_TARGETS[confId] : 8;
+        const maxConf = Math.min(members.length - 1, target);
+        // Balance odd totals: one team may play maxConf-1
+        const have = {};
+        for (const id of members) have[id] = maxConf - (confNeed[id] || 0);
+        let guard = 0;
+        while (guard++ < 4000) {
+          const needy = members
+            .filter((id) => (confNeed[id] || 0) > 0 && totalNeed[id] > 0)
+            .sort((a, b) => (confNeed[b] || 0) - (confNeed[a] || 0) || rng() - 0.5);
+          if (!needy.length) break;
+          const a = needy[0];
+          const partners = members
+            .filter((b) => b !== a && (confNeed[b] || 0) > 0 && totalNeed[b] > 0 && !opponents[a].has(b))
+            .sort((x, y) => (confNeed[y] || 0) - (confNeed[x] || 0) || rng() - 0.5);
+          let placed = false;
+          for (const b of partners.slice(0, 6)) {
+            const ha = pickHome(a, b, false);
+            if (addEdge(ha.homeId, ha.awayId, { isConf: true, isRivalry: false, neutralSite: false })) {
+              placed = true;
+              break;
+            }
+          }
+          if (!placed) {
+            // This team cannot be matched any further (odd count) — accept one short
+            confNeed[a] = 0;
+            totalNeed[a] = totalNeed[a];
           }
         }
-        if (placed) break;
-        if (fcsPool.length && totalNeed[a] > 0) {
-          for (let k = 0; k < Math.min(12, fcsPool.length); k++) {
-            const fcsId = fcsPool[(fcsCursor + k) % fcsPool.length];
-            if (opponents[a].has(fcsId)) continue;
-            if (addEdge(a, fcsId, { isConf: false, isRivalry: false, neutralSite: false })) {
-              fcsCursor += k + 1;
+        // Record any shortfall so the caller can report it
+        for (const id of members) {
+          if ((confNeed[id] || 0) > 0) {
+            // leave the need in totalNeed; it will be filled with a non-conf game
+            confNeed[id] = 0;
+          }
+        }
+      }
+
+      // 3) Cross-conference rivalries
+      for (const r of crossConfRivalries) {
+        if (totalNeed[r.a] <= 0 || totalNeed[r.b] <= 0) continue;
+        const ha = pickHome(r.a, r.b, r.neutral);
+        addEdge(ha.homeId, ha.awayId, { isConf: false, isRivalry: true, neutralSite: ha.neutralSite || r.neutral });
+      }
+
+      // 4) Non-conference fill: FBS first, then one FCS game where needed
+      let guard = 0;
+      while (guard++ < 6000) {
+        const needers = fbsIds.filter((id) => totalNeed[id] > 0).sort((a, b) => totalNeed[b] - totalNeed[a]);
+        if (!needers.length) break;
+        let placed = false;
+        for (const a of needers) {
+          if (totalNeed[a] <= 0) continue;
+          const cands = fbsIds.filter(
+            (b) =>
+              b !== a &&
+              totalNeed[b] > 0 &&
+              !opponents[a].has(b) &&
+              (teams[a].conferenceId === INDEPENDENT ||
+                teams[b].conferenceId === INDEPENDENT ||
+                teams[a].conferenceId !== teams[b].conferenceId)
+          );
+          for (let i = cands.length - 1; i > 0; i--) {
+            const j = Math.floor(rng() * (i + 1));
+            const tmp = cands[i];
+            cands[i] = cands[j];
+            cands[j] = tmp;
+          }
+          cands.sort((x, y) => {
+            const dx = Math.abs((teams[x].overall || 60) - (teams[a].overall || 60));
+            const dy = Math.abs((teams[y].overall || 60) - (teams[a].overall || 60));
+            return dx - dy;
+          });
+          for (const b of cands.slice(0, 24)) {
+            const ha = pickHome(a, b, false);
+            if (addEdge(ha.homeId, ha.awayId, { isConf: false, isRivalry: false, neutralSite: false })) {
               placed = true;
               break;
             }
           }
           if (placed) break;
         }
+        if (placed) continue;
+
+        // FCS tune-up for the most needy team
+        const a = needers[0];
+        const fcsCands = fcsPoolAll
+          .filter((id) => !opponents[a].has(id) && teams[id] && teams[id].isFbs !== true)
+          .slice(0, 30);
+        for (let i = fcsCands.length - 1; i > 0; i--) {
+          const j = Math.floor(rng() * (i + 1));
+          const tmp = fcsCands[i];
+          fcsCands[i] = fcsCands[j];
+          fcsCands[j] = tmp;
+        }
+        let done = false;
+        for (const fcsId of fcsCands) {
+          if (addEdge(a, fcsId, { isConf: false, isRivalry: false, neutralSite: false })) {
+            done = true;
+            break;
+          }
+        }
+        if (!done) break;
       }
-      if (!placed) break;
+
+      // 5) Weeks: maximal matching per week, non-conf early, conf late
+      const weekSlots = {};
+      for (const id of fbsIds) weekSlots[id] = new Set();
+      const assigned = [];
+      const unassigned = edges.slice();
+      function prefScore(edge, week) {
+        if (edge.isRivalry) {
+          if (week >= 11) return 3;
+          if (week <= 4) return 1.5;
+          return 0;
+        }
+        if (edge.isConf) {
+          if (week >= 6 && week <= 14) return 2.4 - Math.abs(10 - week) * 0.05;
+          return -1;
+        }
+        if (week >= 1 && week <= 5) return 2.6 - week * 0.12;
+        if (week >= 12 && week <= 14) return 0.6;
+        return 0;
+      }
+      const order = unassigned.slice().sort((a, b) => (b.isRivalry ? 1 : 0) - (a.isRivalry ? 1 : 0));
+      for (let week = 1; week <= 15; week++) {
+        const candidates = order
+          .filter((e) => !e.week)
+          .map((e) => ({ e, score: prefScore(e, week) }))
+          .filter((x) => x.score > -0.5)
+          .sort((a, b) => b.score - a.score || rng() - 0.5);
+        for (const { e } of candidates) {
+          if (e.week) continue;
+          if (weekSlots[e.homeId].has(week) || weekSlots[e.awayId].has(week)) continue;
+          weekSlots[e.homeId].add(week);
+          weekSlots[e.awayId].add(week);
+          e.week = week;
+          assigned.push(e);
+        }
+      }
+      // Any leftovers: place in any week both teams are free
+      for (const e of order) {
+        if (e.week) continue;
+        for (let week = 1; week <= 16; week++) {
+          if (weekSlots[e.homeId].has(week) || weekSlots[e.awayId].has(week)) continue;
+          weekSlots[e.homeId].add(week);
+          weekSlots[e.awayId].add(week);
+          e.week = week;
+          assigned.push(e);
+          break;
+        }
+      }
+      const stranded = order.filter((e) => !e.week).length;
+      return { edges: assigned, stranded, confNeed, totalNeed, rng, year };
     }
 
-    // 5) Assign weeks (1–14). Never double-book a team. Non-conf early; conf mid/late; rivalries late ok.
-    const weekSlots = {};
-    for (const id of fbsIds) weekSlots[id] = new Set();
+    // Retry until every game has a week
+    let best = null;
+    for (let run = 0; run < 24; run++) {
+      let res = null;
+      try {
+        res = attempt(run);
+      } catch (err) {
+        // A single bad attempt (e.g. an odd leftover) must not kill the season.
+        console.warn("schedule attempt " + run + " failed", err);
+        continue;
+      }
+      if (!best || res.stranded < best.stranded) best = res;
+      if (res.stranded === 0) break;
+    }
+    if (!best) throw new Error("Could not generate a schedule for " + year);
 
-    function assignWeek(edge, preferWeeks) {
-      const a = edge.homeId;
-      const b = edge.awayId;
-      const aFbs = fbsSet.has(a);
-      const bFbs = fbsSet.has(b);
-      const tryWeeks = preferWeeks.concat([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-      const seen = new Set();
-      function free(w) {
-        if (aFbs && weekSlots[a].has(w)) return false;
-        if (bFbs && weekSlots[b].has(w)) return false;
-        return true;
-      }
-      for (const w of tryWeeks) {
-        if (seen.has(w) || !free(w)) continue;
-        seen.add(w);
-        if (aFbs) weekSlots[a].add(w);
-        if (bFbs) weekSlots[b].add(w);
-        edge.week = w;
-        return true;
-      }
-      // Absolute last resort: first free week up to 16
-      for (let w = 1; w <= 16; w++) {
-        if (!free(w)) continue;
-        if (aFbs) weekSlots[a].add(w);
-        if (bFbs) weekSlots[b].add(w);
-        edge.week = w;
-        return true;
-      }
-      edge.week = 15;
-      return false;
-    }
+    const rng = best.rng;
+    const edges = best.edges;
 
-    const nonConf = edges.filter((e) => !e.isConf);
-    const conf = edges.filter((e) => e.isConf);
-    for (const list of [nonConf, conf]) {
-      for (let i = list.length - 1; i > 0; i--) {
-        const j = Math.floor(rng() * (i + 1));
-        const tmp = list[i];
-        list[i] = list[j];
-        list[j] = tmp;
-      }
-    }
-    // Rivalries first within each group for preferred weeks
-    nonConf.sort((a, b) => (b.isRivalry ? 1 : 0) - (a.isRivalry ? 1 : 0));
-    conf.sort((a, b) => (b.isRivalry ? 1 : 0) - (a.isRivalry ? 1 : 0));
-    for (const e of nonConf) {
-      const prefs = e.isRivalry
-        ? [1, 2, 3, 12, 13, 4, 5]
-        : [1, 2, 3, 4, 5, 6];
-      assignWeek(e, prefs);
-    }
-    for (const e of conf) {
-      const prefs = e.isRivalry
-        ? [13, 12, 11, 10, 9, 8]
-        : [6, 7, 8, 9, 10, 11, 12, 13, 5, 4];
-      assignWeek(e, prefs);
-    }
-
-    //     // 5) Materialize schedules + unique games
     function isoDate(week) {
-      // Approximate: Week 1 ≈ first Saturday after Aug 28 of `year`
-      const start = new Date(Date.UTC(year, 7, 28)); // Aug 28
+      const start = new Date(Date.UTC(year, 7, 28));
       while (start.getUTCDay() !== 6) start.setUTCDate(start.getUTCDate() + 1);
       const d = new Date(start);
       d.setUTCDate(d.getUTCDate() + (week - 1) * 7);
@@ -1472,12 +1636,8 @@
     for (const e of edges) {
       eventSeq++;
       const eventId = "gen-" + year + "-" + eventSeq;
-      const home = teams[e.homeId];
-      const away = teams[e.awayId];
-      const homeName = home ? home.name : "Home";
-      const awayName = away ? away.name : "Away";
-      const homeAbbr = home ? home.abbreviation : "HOME";
-      const awayAbbr = away ? away.abbreviation : "AWAY";
+      const home = teams[e.homeId] || {};
+      const away = teams[e.awayId] || {};
       const week = e.week || 1;
       const date = isoDate(week);
       const game = {
@@ -1487,8 +1647,8 @@
         homeId: e.homeId,
         awayId: e.awayId,
         neutralSite: !!e.neutralSite,
-        name: awayName + (e.neutralSite ? " vs " : " at ") + homeName,
-        shortName: awayAbbr + (e.neutralSite ? " vs " : " @ ") + homeAbbr,
+        name: (away.name || "Away") + (e.neutralSite ? " vs " : " at ") + (home.name || "Home"),
+        shortName: (away.abbreviation || "AWAY") + (e.neutralSite ? " vs " : " @ ") + (home.abbreviation || "HOME"),
         homeIsFbs: fbsSet.has(e.homeId),
         awayIsFbs: fbsSet.has(e.awayId),
         generated: true,
@@ -1518,17 +1678,13 @@
           isRivalry: !!e.isRivalry,
         });
       }
-
       if (fbsSet.has(e.homeId)) pushTeamView(e.homeId, e.awayId, e.neutralSite ? "neutral" : "home");
       if (fbsSet.has(e.awayId)) pushTeamView(e.awayId, e.homeId, e.neutralSite ? "neutral" : "away");
     }
 
-    for (const id of fbsIds) {
-      schedules[id].sort((a, b) => a.week - b.week || a.date.localeCompare(b.date));
-    }
+    for (const id of fbsIds) schedules[id].sort((a, b) => a.week - b.week || a.date.localeCompare(b.date));
     games.sort((a, b) => a.week - b.week || a.date.localeCompare(b.date));
 
-    // Stats for debugging / README sanity
     const confCounts = {};
     for (const id of fbsIds) {
       const c = teams[id].conferenceId;
@@ -1544,12 +1700,12 @@
       meta: {
         rivalryCount: edges.filter((e) => e.isRivalry).length,
         totalGames: games.length,
+        stranded: best.stranded,
         confTargets: CONF_GAME_TARGETS,
         confCounts,
       },
     };
   }
-
 
   global.CFBSim = {
     simulateGame,
@@ -1557,6 +1713,7 @@
     conferenceRecord,
     computeTop25,
     accumulateSeasonStats,
+    teamSeasonTotals,
     isPowerOrND,
     confPrestige,
     hashSeed,
@@ -1574,5 +1731,6 @@
     CONF_GAME_TARGETS,
     POWER4,
     G6,
+    BOWL_POOL,
   };
 })(window);

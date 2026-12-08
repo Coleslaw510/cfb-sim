@@ -2,254 +2,257 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Sports Sims · CFB & NFL</title>
-  <link rel="stylesheet" href="css/styles.css" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#080c14" />
+  <title>CFB Dynasty · Sports Sims</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1220'/%3E%3Cpath d='M32 12c9 6 13 14 13 22s-5 15-13 18c-8-3-13-10-13-18s4-16 13-22z' fill='%23fbbf24'/%3E%3Cpath d='M32 20v26M25 28h14M25 36h14' stroke='%230b1220' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="css/styles.css?v=9" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark">CFB</span>
-      <div>
-        <div class="brand-title">Sports Sims</div>
-        <div class="brand-sub">CFB · NFL Dynasty</div>
-      </div>
-    </div>
-    <div class="coin-chip" id="coinChip" hidden title="Shop coins">
-      <span class="coin-icon" aria-hidden="true">●</span>
-      <strong id="coinBalance">0</strong>
-      <span class="coin-label">coins</span>
-    </div>
-    <div class="topbar-actions">
-      <button type="button" class="btn btn-ghost" id="btnTopLeaderboard" title="All-time greatest seasons">Leaderboard</button>
-      <span id="topbarSeasonActions" hidden>
-        <button type="button" class="btn btn-ghost" id="btnTopShop" title="Browse or buy all-time players">All-Time Shop</button>
-        <button type="button" class="btn btn-ghost" id="btnChangeTeam">Change team</button>
-        <button type="button" class="btn btn-ghost danger" id="btnReset">Reset season</button>
-      </span>
-    </div>
-  </header>
+  <div class="app">
 
-  <main>
-    <!-- MODE PICKER -->
+    <!-- ============ LANDING ============ -->
     <section id="view-mode" class="view">
-      <div class="hero">
-        <h1>Pick a game mode</h1>
-        <p>Game Matchup, Season Sim, or NFL Dynasty.</p>
-      </div>
-      <div class="mode-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-bottom:18px">
-        <a class="mode-card" href="matchup.html" style="text-align:left;padding:18px;border-radius:14px;border:1px solid var(--line,#e2e5eb);background:#fff;text-decoration:none;color:inherit;display:block;box-shadow:var(--shadow,0 1px 2px rgba(15,23,42,.06))">
-          <div style="color:#0b3d91;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase">College Football</div>
-          <strong style="display:block;margin:8px 0">Game Matchup</strong>
-          <span style="color:#5c6370;font-size:14px">Pick any two FBS teams, see OVRs, win %, rosters, and sim the game or a series.</span>
-        </a>
-        <button type="button" class="mode-card" id="btnModeCFB" style="text-align:left;padding:18px;border-radius:14px;border:1px solid var(--line,#e2e5eb);background:#fff;cursor:pointer;color:inherit;box-shadow:var(--shadow,0 1px 2px rgba(15,23,42,.06))">
-          <div style="color:#0b3d91;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase">College Football</div>
-          <strong style="display:block;margin:8px 0">Season Sim</strong>
-          <span style="color:#5c6370;font-size:14px">Week-by-week FBS, bowls, CFP, all-time shop.</span>
-        </button>
-        <a class="mode-card" href="https://coleslaw510.github.io/nfl-dynasty/?mode=nfl" style="text-align:left;padding:18px;border-radius:14px;border:1px solid var(--line,#e2e5eb);background:#fff;text-decoration:none;color:inherit;display:block;box-shadow:var(--shadow,0 1px 2px rgba(15,23,42,.06))">
-          <div style="color:#0b7a3b;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase">NFL</div>
-          <strong style="display:block;margin:8px 0">Dynasty</strong>
-          <span style="color:#5c6370;font-size:14px">Cap, free agency, draft, aging — classic dynasty.</span>
-        </a>
+      <div class="landing">
+        <div class="landing-brand">
+          <span class="brand-mark">CFB</span>
+          <span>Sports Sims</span>
+        </div>
+        <div class="landing-hero">
+          <span class="eyebrow">College football dynasty</span>
+          <h1>Recruit nobody.<br />Buy legends.</h1>
+          <p class="landing-sub">Take over any FBS program, sim real 2026 schedules week by week, chase the 12-team playoff, and spend your coin haul on all-time greats until the roster is yours.</p>
+          <div class="landing-actions">
+            <button type="button" class="btn btn-primary btn-lg" id="btnModeCFB">Start a dynasty</button>
+            <a class="btn btn-ghost btn-lg" href="matchup.html">Quick matchup</a>
+          </div>
+        </div>
+        <div class="landing-grid">
+          <a class="landing-card" href="matchup.html">
+            <span class="landing-kicker">College football</span>
+            <strong>Game Matchup</strong>
+            <span>Any two of the 138 FBS teams. Win %, spread, rosters, and a series simulator.</span>
+          </a>
+          <a class="landing-card" href="https://coleslaw510.github.io/nfl-dynasty/?mode=nfl">
+            <span class="landing-kicker">NFL</span>
+            <strong>Pro Dynasty</strong>
+            <span>Salary cap, free agency, the draft, and player aging.</span>
+          </a>
+          <button type="button" class="landing-card" id="btnLandingBoard">
+            <span class="landing-kicker">Community</span>
+            <strong>All-Time Board</strong>
+            <span>Greatest seasons submitted by everyone playing. Never resets.</span>
+          </button>
+        </div>
+        <div id="landingSaved" class="mt-16" hidden></div>
+        <p class="landing-foot">Schedules, rosters &amp; logos via ESPN public APIs · ratings from TeamCrafters CFB27 · saves in this browser</p>
       </div>
     </section>
 
-    <!-- TEAM PICKER -->
+    <!-- ============ TEAM PICKER ============ -->
     <section id="view-picker" class="view" hidden>
-      <div class="hero">
-        <h1>Pick your school</h1>
-        <p>Choose an FBS team, load its real 2026 ESPN schedule and roster, then sim the season week by week through bowls and the CFP.</p>
-        <div class="hero-actions">
-          <button type="button" class="btn btn-ghost" id="btnBrowseShop">Browse All-Time Shop</button>
-          <button type="button" class="btn btn-ghost" id="btnBrowseLeaderboard">All-Time Leaderboard</button>
-          <span class="muted small">Shop before you sim · public greatest seasons never reset.</span>
+      <header class="page-head">
+        <div>
+          <span class="eyebrow">New dynasty</span>
+          <h1>Pick your school</h1>
+          <p class="muted">Every FBS program is playable. You keep your coins, shop players, and history across seasons.</p>
         </div>
-      </div>
+        <div class="page-head-actions">
+          <button type="button" class="btn btn-ghost" id="btnBrowseShop">All-Time Shop</button>
+          <button type="button" class="btn btn-ghost" id="btnBrowseLeaderboard">Leaderboard</button>
+        </div>
+      </header>
       <div class="filters">
-        <input type="search" id="teamSearch" placeholder="Search teams…" autocomplete="off" />
-        <select id="confFilter">
+        <label class="search-field">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+          <input type="search" id="teamSearch" placeholder="Search teams…" autocomplete="off" />
+        </label>
+        <select id="confFilter" aria-label="Filter by conference">
           <option value="">All conferences</option>
         </select>
       </div>
       <div id="teamGrid" class="team-grid" aria-live="polite"></div>
     </section>
 
-    <!-- SEASON DASHBOARD -->
+    <!-- ============ SEASON APP ============ -->
     <section id="view-season" class="view" hidden>
-      <div id="recapCard" hidden></div>
+      <header class="topbar" id="topbar">
+        <button type="button" class="topbar-team" id="btnTeamHome" title="Season home">
+          <span class="topbar-logo" id="topbarLogo"></span>
+          <span class="topbar-meta">
+            <strong id="topbarName">Team</strong>
+            <span id="topbarSub">2026 · 0–0</span>
+          </span>
+        </button>
+        <div class="topbar-right">
+          <button type="button" class="coin-chip" id="coinChip" title="Shop coins">
+            <span class="coin-dot" aria-hidden="true"></span>
+            <strong id="coinBalance">0</strong>
+          </button>
+          <button type="button" class="icon-btn" id="btnMenu" aria-label="Menu" aria-haspopup="dialog">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+          </button>
+        </div>
+      </header>
 
-      <div class="season-header">
-        <div class="team-chip" id="myTeamChip"></div>
-        <div class="week-controls">
-          <div class="week-meta">
-            <span class="eyebrow">Season progress</span>
-            <strong id="weekLabel">Week 1</strong>
-            <span id="recordLabel" class="muted">0–0</span>
+      <main class="shell">
+        <div id="recapBanner" hidden></div>
+
+        <section id="panel-season" class="panel">
+          <div id="heroCard"></div>
+          <div id="actionRow" class="action-row"></div>
+          <div id="lastResult"></div>
+          <div id="scheduleSection"></div>
+          <div id="historySection"></div>
+        </section>
+
+        <section id="panel-team" class="panel" hidden>
+          <div id="teamHeader"></div>
+          <div id="depthSection"></div>
+          <div id="purchasesSection"></div>
+        </section>
+
+        <section id="panel-league" class="panel" hidden>
+          <div class="seg" id="leagueSeg" role="tablist">
+            <button type="button" class="seg-btn active" data-sub="standings">Standings</button>
+            <button type="button" class="seg-btn" data-sub="poll">Top 25</button>
           </div>
-          <button type="button" class="btn btn-primary" id="btnSimWeek">Sim next week</button>
-          <button type="button" class="btn btn-ghost" id="btnSimPostseason" hidden>Sim rest of postseason</button>
-          <button type="button" class="btn btn-ghost" id="btnSeasonShop">Browse All-Time Shop</button>
-        </div>
-      </div>
+          <div id="leagueBody"></div>
+        </section>
 
-      <nav class="tabs" role="tablist">
-        <button type="button" class="tab active" data-tab="schedule">Schedule</button>
-        <button type="button" class="tab" data-tab="box">Box score</button>
-        <button type="button" class="tab" data-tab="depth">Depth chart</button>
-        <button type="button" class="tab" data-tab="standings">Standings</button>
-        <button type="button" class="tab" data-tab="top25">Top 25</button>
-        <button type="button" class="tab" data-tab="stats">Season stats</button>
-        <button type="button" class="tab" data-tab="postseason">Postseason</button>
-        <button type="button" class="tab" data-tab="recap">Recap</button>
-        <button type="button" class="tab" data-tab="history">History</button>
-        <button type="button" class="tab" data-tab="leaderboard">Leaderboard</button>
+        <section id="panel-stats" class="panel" hidden>
+          <div class="seg" id="statsSeg" role="tablist">
+            <button type="button" class="seg-btn active" data-sub="team">My team</button>
+            <button type="button" class="seg-btn" data-sub="fbs">FBS leaders</button>
+            <button type="button" class="seg-btn" data-sub="units">Team units</button>
+          </div>
+          <div id="statsBody"></div>
+        </section>
+
+        <section id="panel-postseason" class="panel" hidden>
+          <div id="postseasonBody"></div>
+        </section>
+      </main>
+
+      <nav class="tabbar" id="tabbar" aria-label="Sections">
+        <button type="button" class="tab active" data-tab="season">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" /></svg>
+          <span>Season</span>
+        </button>
+        <button type="button" class="tab" data-tab="team">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z" /></svg>
+          <span>Team</span>
+        </button>
+        <button type="button" class="tab" data-tab="league">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" /></svg>
+          <span>League</span>
+        </button>
+        <button type="button" class="tab" data-tab="stats">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 20V12M12 20V6M18 20v-5" /><circle cx="6" cy="8" r="1.6" /><circle cx="12" cy="3.5" r="1.6" /><circle cx="18" cy="12" r="1.6" /></svg>
+          <span>Stats</span>
+        </button>
+        <button type="button" class="tab" data-tab="postseason">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5v12H3zM16 4h5v16h-5zM8 12h8" /></svg>
+          <span>Playoffs</span>
+        </button>
       </nav>
-
-      <div id="panel-schedule" class="panel">
-        <div id="scheduleList" class="schedule-list"></div>
-      </div>
-
-      <div id="panel-box" class="panel" hidden>
-        <div id="boxScore" class="box-empty">Sim a week to see your box score.</div>
-      </div>
-
-      <div id="panel-depth" class="panel" hidden>
-        <div class="panel-head depth-controls">
-          <h2>Depth chart</h2>
-          <select id="depthTeamSelect" aria-label="Team for depth chart"></select>
-        </div>
-        <div id="depthChart" class="box-empty">Loading roster…</div>
-      </div>
-
-      <div id="panel-standings" class="panel" hidden>
-        <div class="panel-head">
-          <h2 id="standingsTitle">Conference standings</h2>
-          <p class="muted small">Overall record · conference games in parentheses when known</p>
-        </div>
-        <div id="standingsTable"></div>
-      </div>
-
-      <div id="panel-top25" class="panel" hidden>
-        <div class="panel-head">
-          <h2>Sim Top 25</h2>
-          <p class="muted small">Weights win%, P4/ND conference strength, quality wins, and SOS — margins are dampened. See README.</p>
-        </div>
-        <div id="top25Table"></div>
-      </div>
-
-      <div id="panel-stats" class="panel" hidden>
-        <div class="panel-head">
-          <h2>Season stats</h2>
-          <p class="muted small">Season totals (Yds, TD) · class year on every row · gold/silver/bronze medals only on FBS leaders.</p>
-        </div>
-        <div id="seasonStats"></div>
-      </div>
-
-      <div id="panel-postseason" class="panel" hidden>
-        <div id="postseasonPanel" class="box-empty">Finish the regular season to unlock the postseason.</div>
-      </div>
-
-      <div id="panel-recap" class="panel" hidden>
-        <div class="box-empty">Complete the postseason to see your end-of-season recap.</div>
-      </div>
-
-      <div id="panel-history" class="panel" hidden>
-        <div class="panel-head">
-          <h2>Season history</h2>
-          <p class="muted small">Archived seasons for your school(s). Start next season from Recap to save the current year.</p>
-        </div>
-        <div id="historyPanel" class="box-empty">No history yet.</div>
-      </div>
-
-      <div id="panel-leaderboard" class="panel" hidden>
-        <div id="leaderboardMountSeason"></div>
-      </div>
     </section>
 
-    <!-- PUBLIC ALL-TIME LEADERBOARD -->
-    <section id="view-leaderboard" class="view" hidden>
-      <div class="shop-header">
+    <!-- ============ SHOP ============ -->
+    <section id="view-shop" class="view" hidden>
+      <header class="page-head">
         <div>
-          <div class="eyebrow">Public · never resets</div>
-          <h1>All-Time Leaderboard</h1>
-          <p class="muted">Greatest finished seasons from anyone on this site. Full Reset does not clear the board. Submit from your season recap.</p>
+          <span class="eyebrow" id="shopEyebrow">All-Time Shop</span>
+          <h1>Buy a legend</h1>
+          <p class="muted" id="shopBlurb">Real historical players join your depth chart. The best OVR at each position starts.</p>
         </div>
-        <div class="shop-header-actions">
+        <div class="page-head-actions">
+          <button type="button" class="btn btn-ghost" id="btnShopBack">Back</button>
+        </div>
+      </header>
+
+      <div class="shop-top">
+        <div class="coin-chip coin-chip--lg">
+          <span class="coin-dot" aria-hidden="true"></span>
+          <strong id="shopCoinBalance">0</strong>
+          <span class="coin-label">coins</span>
+        </div>
+        <div class="shop-top-meta" id="shopMeta"></div>
+      </div>
+
+      <div class="filters">
+        <label class="search-field">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+          <input type="search" id="shopSearch" placeholder="Search players…" autocomplete="off" />
+        </label>
+        <select id="shopTeamFilter" aria-label="Filter by school"><option value="">All schools</option></select>
+        <select id="shopSort" aria-label="Sort">
+          <option value="ovr">Best OVR</option>
+          <option value="upgrade">Biggest upgrade</option>
+          <option value="cost">Cheapest</option>
+          <option value="name">Name</option>
+        </select>
+      </div>
+      <div class="chip-row" id="shopPosChips"></div>
+      <div id="shopGrid" class="shop-grid"></div>
+    </section>
+
+    <!-- ============ LEADERBOARD ============ -->
+    <section id="view-leaderboard" class="view" hidden>
+      <header class="page-head">
+        <div>
+          <span class="eyebrow">Community · never resets</span>
+          <h1>All-Time Board</h1>
+          <p class="muted">Greatest finished seasons on this site. Submit yours from the season recap.</p>
+        </div>
+        <div class="page-head-actions">
           <button type="button" class="btn btn-ghost" id="btnLeaderboardBack">Back</button>
           <button type="button" class="btn btn-ghost" id="btnLeaderboardRefresh">Refresh</button>
         </div>
-      </div>
+      </header>
       <div id="leaderboardMount"></div>
     </section>
+  </div>
 
-    <!-- BETWEEN-SEASON ALL-TIME SHOP -->
-    <section id="view-shop" class="view" hidden>
-      <div class="shop-header">
-        <div>
-          <div class="eyebrow" id="shopEyebrow">Between seasons</div>
-          <h1>All-Time Shop</h1>
-          <p class="muted" id="shopBlurb">Browse and buy real historical greats. They join your depth chart as starters and give a soft rating boost.</p>
-        </div>
-        <div class="shop-header-actions">
-          <div class="coin-chip large" title="Your balance">
-            <span class="coin-icon" aria-hidden="true">●</span>
-            <strong id="shopCoinBalance">0</strong>
-            <span class="coin-label">coins</span>
-          </div>
-          <button type="button" class="btn btn-ghost" id="btnShopBack">Back to recap</button>
-          <button type="button" class="btn btn-primary" id="btnShopStartSeason">Start next season</button>
-        </div>
+  <!-- ============ OVERLAYS ============ -->
+  <div id="modal" class="modal" hidden>
+    <div class="modal-backdrop" data-close="modal"></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <h2 id="modalTitle"></h2>
+        <button type="button" class="icon-btn" data-close="modal" aria-label="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+        </button>
       </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
 
-      <div class="shop-layout">
-        <div class="shop-main">
-          <div class="shop-filters filters">
-            <input type="search" id="shopSearch" placeholder="Search players…" autocomplete="off" />
-            <select id="shopTeamFilter"><option value="">All teams</option></select>
-            <select id="shopPosFilter">
-              <option value="">All positions</option>
-              <option>QB</option><option>RB</option><option>WR</option><option>TE</option>
-              <option>OL</option><option>DL</option><option>LB</option><option>DB</option>
-              <option>K</option><option>P</option>
-            </select>
-            <select id="shopSort">
-              <option value="ovr">Sort: OVR</option>
-              <option value="cost">Sort: Cost</option>
-              <option value="name">Sort: Name</option>
-              <option value="school">Sort: School</option>
-            </select>
-          </div>
-          <div id="shopMeta" class="muted small shop-meta"></div>
-          <div id="shopGrid" class="shop-grid"></div>
-        </div>
-        <aside class="shop-side">
-          <div class="shop-card">
-            <h3>Your purchases</h3>
-            <div id="shopOwnedList" class="owned-list muted small">None yet.</div>
-            <p class="muted small shop-note">Purchases insert at <strong>#1 depth</strong> for that position on <em>your</em> team only. Coin goals show on the season recap.</p>
-          </div>
-        </aside>
-      </div>
-    </section>
+  <div id="sheet" class="sheet" hidden>
+    <div class="modal-backdrop" data-close="sheet"></div>
+    <div class="sheet-card" role="dialog" aria-modal="true">
+      <div class="sheet-grab"></div>
+      <div id="sheetBody"></div>
+    </div>
+  </div>
 
-  </main>
-
-  <footer class="footer">
-    <span>Schedules, rosters &amp; logos via ESPN public APIs · ratings seeded from AP Top 25 · local only · auto-saves in this browser</span>
-    <button type="button" class="btn btn-ghost danger" id="btnFullReset">Full Reset</button>
-  </footer>
+  <div id="busy" class="busy" hidden>
+    <div class="busy-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <strong id="busyLabel">Simulating…</strong>
+      <span class="muted small" id="busyDetail"></span>
+    </div>
+  </div>
 
   <div id="toast" class="toast" hidden></div>
 
-  <script src="js/sim.js"></script>
-  <script src="js/roster-engine.js"></script>
-  <script src="js/economy.js"></script>
-  <script src="js/leaderboard.js"></script>
-  <script src="js/app.js"></script>
+  <script src="js/sim.js?v=9"></script>
+  <script src="js/roster-engine.js?v=9"></script>
+  <script src="js/economy.js?v=9"></script>
+  <script src="js/leaderboard.js?v=9"></script>
+  <script src="js/app.js?v=9"></script>
 </body>
 </html>
