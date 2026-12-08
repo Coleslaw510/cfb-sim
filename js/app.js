@@ -1630,7 +1630,11 @@
             (coins >= cost ? "Sign" : "Need " + (cost - coins)) + "</button>") +
         "</div></div>"
       );
-    }).join("") || '<div class="empty">No players match that filter.</div>';
+    }).join("") ||
+      (!total && shopFilter.afford
+        ? '<div class="empty" style="text-align:center">Nothing in your price range — you have ' + coins + " coins.<br>" +
+          '<button type="button" class="btn btn-sm mt-12" data-act="shop-all">Show every player</button></div>'
+        : '<div class="empty">No players match that filter.</div>');
     if (total > list.length) {
       $("#shopGrid").innerHTML += '<div class="shop-more"><button type="button" class="btn" data-act="shop-more">Show ' +
         Math.min(60, total - list.length) + " more (" + (total - list.length) + " left)</button></div>";
@@ -2057,6 +2061,7 @@
       if (!act) return;
       const name = act.dataset.act;
       if (name === "shop-more") { shopFilter.limit += 60; renderShopGrid(); return; }
+      if (name === "shop-all") { shopFilter.afford = false; showShop(); return; }
       if (name === "advance") { advancePrimary(); return; }
       if (name === "sim-4") { simWeeks(4); return; }
       if (name === "sim-end") { simToEndOfSeason(); return; }
