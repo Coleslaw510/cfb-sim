@@ -4,6 +4,7 @@
 
   /** Static goal definitions shown in the UI. Amounts are coin payouts. */
   const GOAL_DEFS = [
+    { id: "season-wins", label: "Season wins (per win)", amount: 10, group: "Regular season", perEvent: true },
     { id: "wins-6", label: "Win 6+ games (bowl eligible)", amount: 75, group: "Regular season" },
     { id: "wins-8", label: "Win 8+ games", amount: 140, group: "Regular season" },
     { id: "wins-10", label: "Win 10+ games", amount: 280, group: "Regular season" },
@@ -68,6 +69,8 @@
     const byId = {};
     GOAL_DEFS.forEach((g) => { byId[g.id] = g; });
 
+    // Baseline: every win pays something, so a rough year still buys progress.
+    if (wins > 0) add(byId["season-wins"], wins + " win" + (wins > 1 ? "s" : ""), wins);
     if (wins >= 6) add(byId["wins-6"]);
     if (wins >= 8) add(byId["wins-8"]);
     if (wins >= 10) add(byId["wins-10"]);

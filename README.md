@@ -53,6 +53,7 @@ Coins are earned from season goals and **carry across seasons and teams**. A com
 
 | Goal | Coins |
 |------|-------|
+| Every win (baseline) | 10 each |
 | 6 / 8 / 10 / 11 / 12 wins | 75 / 140 / 280 / 200 / 260 |
 | Undefeated regular season | 500 |
 | Conference championship game / win | 100 / 320 |
